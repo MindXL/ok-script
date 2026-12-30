@@ -1,6 +1,6 @@
 # ChildSession 按任务启用共享内存持续截图
 
-状态为设计提案。基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。本文的新增接口、指令和验收指标都尚未实现。现有设计见 [Child session device](child-session-plan.md)。
+基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1 已实现独立帧契约和传输。Agent 控制指令、任务接口、输入保护和跨会话性能验收仍在计划中。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
 
 ## 1. 选型与范围
 
@@ -23,7 +23,7 @@
 |[client.py](../../ok/child_session/client.py)、[protocol.py](../../ok/child_session/protocol.py)|在现有握手中协商能力，新增有界的流控制请求。逐帧等待走本地事件，不占用输入连接的 `_lock`。|
 |[agent_server.py](../../ok/child_session/agent_server.py)|按连接管理流所有权，统一仲裁 `Agent.frame()` 与持续采集。复用 `GameWindow`、覆盖窗口刷新、裁剪和现有 WGC 实现。|
 |[windows_graphics.py](../../ok/device/capture_methods/windows_graphics.py)|优先复用已有请求、取消与关闭能力，先测并发再决定是否需要改动。|
-|拟新增 `ok/child_session/stream.py`、`stream_win32.py`、`stream_worker.py`|分别负责帧与状态契约、Windows 映射和同步对象、Agent 写线程。原生 API 延迟导入，协议与状态机可用假时钟和内存替身单测。|
+|[stream.py](../../ok/child_session/stream.py)、[stream_win32.py](../../ok/child_session/stream_win32.py)、拟新增 `stream_worker.py`|分别负责帧与状态契约、Windows 映射和同步对象、Agent 写线程。原生 API 延迟导入，协议与状态机可用假时钟和内存替身单测。|
 
 ### 任务调用示意
 
@@ -51,7 +51,19 @@ with self.capture_stream() as stream:
 |`capture_ns`、`publish_ns`、`receive_ns`|同机两端使用 `time.perf_counter_ns()`。分别记录 WGC 返回、写完像素发布、主端复制完成。第一项不代表应用渲染时刻。接收时间只保存在主端。|
 |`image`|主端独立、连续的 H×W×3 BGR uint8 数组，可跨下一次写入和流关闭继续持有。|
 
-协议 v1 固定小端、定宽字段，头部另存魔数、布局版本、头长、容量、状态与有效载荷长度。实现时在一个模块定义布局并以固定字节样本锁定。首版强制步长为宽×3，映射总长度为头长加步长×高。映射前设置最大尺寸和字节数上限，读取前校验头长、乘积、边界、目标与代号。尺寸变化整代失效，禁止原地扩容。
+协议 v1 固定小端、定宽字段，布局由 `stream.py` 定义并以[固定字节样本](../../tests/test_child_session_stream_layout.py)锁定。步长为宽×3，宽高分别不超过 16384，像素总量不超过 128 MiB。映射总长度为 96 字节加步长×高。读取前校验布局、边界、目标与代号。尺寸变化整代失效，禁止原地扩容。
+
+|字节偏移|v1 内容|
+|---|---|
+|0–15|魔数 `OKFS`、版本、头长、映射总长度|
+|16–47|16 字节随机代号、会话 ID、PID、HWND|
+|48–63|宽、高、步长、像素格式（1 为 BGR8）|
+|64–95|状态、有效载荷长度、采集时间、发布时间、序号|
+|96 起|完整 BGR 像素|
+
+主端用新建的 `StreamSpec` 调用 `FrameStream.create(spec)`，写端用相同绑定调用 `FrameStream.attach(spec)`。状态依次为已创建、写端已附着、已发布。独立停止事件一旦置位，本代立即失效。对象名由代号派生，代号也应从普通日志中排除。
+
+写端用 `publish(image, capture_ns)` 发布，主端用 `wait_next(timeout=...)` 消费。两端均可用 `latest()` 取得不推进游标的快照。普通等帧超时返回 `None`，零超时只轮询一次。锁竞争超时抛出 `StreamLockTimeout`。两端均需退出上下文或调用 `close()`，最后一个在途操作结束后才释放本地句柄。持锁进程异常退出由互斥锁遗弃检测处理，锁外失联由 S2 控制连接负责。
 
 ### 建立与回收
 
@@ -90,7 +102,25 @@ with self.capture_stream() as stream:
 |S4 故障和输入保护|隔离测试 Agent 中注入故障，核验输入与回退|写端抛错、卡住、持锁失败、主端退出、断连、重连及目标替换时，无旧帧驱动动作、无重复提交或遗留对象。|
 |S5 打包与验收|Windows x64 原生 wheel、独立动态测试窗口、最小示例任务|从安装包运行下述对照，验证默认按需、显式开流、关闭后恢复按需和新旧端兼容。|
 
-**先做 S1。** 每阶段独立提交与回归。单测扩展 [test_child_session.py](../../tests/test_child_session.py)、[test_device_manager.py](../../tests/test_device_manager.py) 和 [test_task_executor_next_frame.py](../../tests/test_task_executor_next_frame.py)，新增独立流测试。单元测试不依赖真实桌面，跨会话验收另列 Windows 实机记录。
+每阶段独立提交与回归。S1 使用[合成帧测试](../../tests/test_child_session_stream.py)、[Win32 进程测试](../../tests/test_child_session_stream_win32.py)和[跨会话实测](../../tests/test_child_session_stream_cross_session.py)。Win32 对象统一使用 `Global\`。普通权限不足时验证明确报错，依赖创建权限的测试显示跳过。以管理员权限运行时，创建失败会导致测试失败。生产路径不自动降级或提权。后续接入时扩展 [test_child_session.py](../../tests/test_child_session.py)、[test_device_manager.py](../../tests/test_device_manager.py) 和 [test_task_executor_next_frame.py](../../tests/test_task_executor_next_frame.py)。
+
+### S1 跨会话实测
+
+Windows x64、Python 3.12.10。同一用户的主会话 1 和子会话 2 均以管理员权限运行测试进程。主端通过 Windows 查询子会话 ID，并复核写端 PID 34344 所属会话。复测时子会话处于连接状态（Active），测试结束后断开临时 RDP 预览，保留子会话登录。未操作游戏。
+
+主端独占创建 `Global\` 映射、互斥锁与两个事件。写端绑定自己的消息窗口并打开现有对象。12 张 1920×1080 BGR8 合成帧的序号、目标、时间顺序和全部像素均通过校验。写端关闭后，主端收到停止信号，已复制数组仍然有效。两端关闭后可独占重建同名对象。该用例逐帧握手，不能用于推断帧率或 WGC 性能。
+
+复测时在仓库根目录打开管理员 PowerShell，保留已登录的同用户 Windows 子会话。用例通过任务计划程序的 [RunEx](https://learn.microsoft.com/en-us/windows/win32/taskschd/registeredtask-runex) 在指定子会话启动一次性测试进程，结束后删除任务。临时目录仅传递控制信息，像素始终走共享内存。显式启用后如果缺少子会话或管理员权限，用例会失败。
+
+```powershell
+$env:OK_CHILD_SESSION_STREAM_TEST = '1'
+try {
+    $files = (Get-ChildItem tests/test_child_session_stream*.py).FullName
+    & .\.venv\Scripts\python.exe -m pytest @files -o addopts=-ra -q -s
+} finally {
+    Remove-Item Env:OK_CHILD_SESSION_STREAM_TEST
+}
+```
 
 ### 验收方法
 
