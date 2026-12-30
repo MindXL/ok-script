@@ -1,6 +1,6 @@
 # ChildSession 按任务启用共享内存持续截图
 
-基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1 已实现独立帧契约和传输。Agent 控制指令、任务接口、输入保护和跨会话性能验收仍在计划中。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
+基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1、S2 已实现帧契约、传输、Agent 写线程和控制协议。任务接口、输入保护和跨会话性能验收仍在计划中。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
 
 ## 1. 选型与范围
 
@@ -66,6 +66,8 @@ with self.capture_stream() as stream:
 写端用 `publish(image, capture_ns)` 发布，主端用 `wait_next(timeout=...)` 消费。两端均可用 `latest()` 取得不推进游标的快照。普通等帧超时返回 `None`，零超时只轮询一次。锁竞争超时抛出 `StreamLockTimeout`。两端均需退出上下文或调用 `close()`，最后一个在途操作结束后才释放本地句柄。持锁进程异常退出由互斥锁遗弃检测处理，锁外失联由 S2 控制连接负责。
 
 ### 建立与回收
+
+S2 可直接使用 `with client.start_stream(first_frame_timeout=3.0) as stream:`。启动会消耗首张验证帧，`stream.latest()` 可读取当前快照，`stream.wait_next(timeout=0.15)` 等待更新。显式开流遇到旧 Agent 会抛出 `AgentError`，原连接仍可调用 `client.frame()`。控制连接每 2.5 秒查询状态，单次套接字超时为 3 秒，Agent 在连接空闲 10 秒后回收。停止等待写线程最多 1 秒，若仍处于 `stopping`，在其退出前拒绝新流与按需采集。任务上下文在 S3 接入。
 
 1. 主端复查当前 Agent、会话、前台、目标 PID、HWND 和客户区。为现有 `hello` 响应增加可选能力 `frame_stream_v1`。旧 Agent 缺少能力就保持原生路径。旧客户端仍可使用 `frame`。
 2. 主会话在 Windows 全局命名空间（`Global\`）中为本代独占创建随机命名的纯内存映射、互斥锁、新帧事件与停止事件，供子会话访问。纯内存映射由系统分页文件支持（pagefile-backed mapping），应用无需创建磁盘文件。限定当前用户访问，拒绝重名。Agent 只能打开既有对象，校验初始化头部与本次绑定，不能在打开失败时另建同名对象。创建权限不足时不自动提权，返回明确原因。参见 [Windows 内核对象命名空间](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)。

@@ -289,12 +289,14 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
         finally:
             self.get_frame_lock.release()
 
-    def get_frame_for_probe(self, timeout):
+    def get_frame_for_probe(self, timeout, *, cancelled=None):
         """Try to produce a frame within the caller's absolute time budget.
 
         Unlike BaseCaptureMethod.get_frame(), this deliberately propagates
         CaptureBusyException so capture-method selection can distinguish BUSY
         from a WGC instance that actually failed to produce a frame.
+        The optional cancellation check runs between session waits, while
+        keeping one native frame request pending across slow readbacks.
         """
         timeout = max(0.0, float(timeout))
         deadline = time.monotonic() + timeout
@@ -303,7 +305,7 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
             raise CaptureBusyException('Windows Graphics Capture is busy')
 
         try:
-            return self._do_get_frame(frame_deadline=deadline)
+            return self._do_get_frame(frame_deadline=deadline, cancelled=cancelled)
         finally:
             self.get_frame_lock.release()
 
@@ -378,7 +380,7 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
         finally:
             self.get_frame_lock.release()
 
-    def _do_get_frame(self, frame_deadline=None, recognition=None, region=None):
+    def _do_get_frame(self, frame_deadline=None, recognition=None, region=None, cancelled=None):
         if self.exit_event.is_set():
             return None
         with self.lock:
@@ -404,6 +406,8 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
         try:
             # ExitEvent cannot wake a native wait. Poll it at most 50 ms apart.
             while not self.exit_event.is_set() and generation == self._frame_cancel_generation:
+                if cancelled is not None and cancelled():
+                    return None
                 remaining = frame_deadline - time.monotonic()
                 if remaining <= 0:
                     return None

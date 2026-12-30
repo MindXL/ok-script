@@ -183,6 +183,11 @@ class FrameStream:
                 if self._closed and not self._active:
                     self._transport.close()
 
+    def check_running(self):
+        """Check peer cancellation even when capture has no pixels to publish."""
+        with self._operation() as transport:
+            transport.check_running()
+
     def stop(self):
         with self._lifetime:
             if not self._closed:

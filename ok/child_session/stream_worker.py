@@ -1,0 +1,156 @@
+"""Single-owner WGC producer for an authenticated ChildSession connection."""
+
+import threading
+import time
+
+import numpy as np
+
+from .stream import FrameStream, StreamError, StreamSpec, StreamStopped
+
+
+class CaptureUnavailable(StreamError):
+    """The native WGC session could not start for the bound window."""
+
+
+def _open_capture(window):
+    from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
+
+    capture = WindowsGraphicsCaptureMethod(window, backend='native')
+    if capture.session is None:
+        capture.close()
+        raise CaptureUnavailable
+    return capture
+
+
+class StreamWorker:
+    def __init__(self, agent, owner, spec: StreamSpec):
+        self.agent = agent
+        self.owner = owner
+        self.spec = spec
+        self.thread = threading.Thread(target=self._run, name='ChildSession stream', daemon=True)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._stream = None
+        self._state = 'starting'
+        self._seq = self._empty_frames = 0
+        self._error_type = None
+
+    def start(self):
+        self.thread.start()
+
+    def status(self):
+        with self._lock:
+            return dict(ok=True, state=self._state, seq=self._seq,
+                        error_type=self._error_type, empty_frames=self._empty_frames)
+
+    def _revoke(self, error=None):
+        with self._lock:
+            self._stop.set()
+            if error is not None:
+                self._error_type = type(error).__name__
+            if self._state in ('starting', 'running'):
+                self._state = 'stopping'
+            stream = self._stream
+        if stream is not None:
+            stream.stop()
+
+    def stop(self, timeout=1.0):
+        self._revoke()
+        self.thread.join(timeout)
+        if self.thread.is_alive():
+            with self._lock:
+                if self._state == 'stopping':
+                    self._error_type = self._error_type or 'TimeoutError'
+            return False
+        return True
+
+    def latest(self):
+        with self._lock:
+            if self._state != 'running':
+                return None
+            stream = self._stream
+        try:
+            packet = stream.latest()
+        except StreamStopped:
+            return None
+        except Exception as exc:
+            self._revoke(exc)
+            return None
+        if packet is not None and not self._stop.is_set():
+            return packet.image
+        return None
+
+    def _cancelled(self):
+        return self._stop.is_set() or self.agent.exit_event.is_set()
+
+    def _run(self):
+        try:
+            with FrameStream.attach(self.spec) as stream:
+                with self._lock:
+                    self._stream = stream
+                # A legacy frame request may still own the capture.
+                while not self.agent._capture_lock.acquire(timeout=.05):
+                    if self._cancelled():
+                        return
+                    stream.check_running()
+                try:
+                    if not self._cancelled():
+                        self._produce(stream)
+                finally:
+                    self.agent._capture_lock.release()
+        except StreamStopped:
+            pass
+        except Exception as exc:
+            with self._lock:
+                self._error_type = type(exc).__name__
+        finally:
+            with self._lock:
+                self._stream = None
+                self._state = 'failed' if self._error_type else 'stopped'
+
+    def _produce(self, stream):
+        def cancelled():
+            stream.check_running()
+            return self._cancelled()
+
+        capture = None
+        error = None
+        try:
+            self.agent.validate_target(self.spec)
+            self.agent._close_capture()
+            if self._cancelled():
+                return
+            capture = _open_capture(self.agent.window)
+            while not self._cancelled():
+                self.agent.validate_target(self.spec)
+                self.agent.window.refresh_overlays()
+                # Poll cancellation within a single request. Restarting it
+                # every 50 ms would discard slower GPU readbacks indefinitely.
+                image = capture.get_frame_for_probe(4, cancelled=cancelled)
+                capture_ns = time.perf_counter_ns()
+                if self._cancelled():
+                    break
+                self.agent.validate_target(self.spec)
+                if image is None:
+                    stream.check_running()
+                    with self._lock:
+                        self._empty_frames += 1
+                    self._stop.wait(.005)
+                    continue
+                seq = stream.publish(np.ascontiguousarray(image), capture_ns)
+                with self._lock:
+                    self._seq = seq
+                    if not self._stop.is_set():
+                        self._state = 'running'
+        except StreamStopped:
+            pass
+        except Exception as exc:
+            error = exc
+        finally:
+            # Expose failures before waking the host, even if the driver
+            # gets stuck during teardown.
+            try:
+                self._revoke(error)
+            finally:
+                if capture is not None:
+                    capture.close()
