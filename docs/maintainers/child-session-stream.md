@@ -1,6 +1,6 @@
 # ChildSession 按任务启用共享内存持续截图
 
-基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1～S4 已接入帧传输、Agent 写线程、控制协议、任务上下文和可选的决策帧输入保护。原生安装包、跨会话性能和长跑验收留待 S5。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
+基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1～S4 已接入帧传输、Agent 写线程、控制协议、任务上下文和可选的决策帧输入保护。S5 的[原生包与跨会话实测](child-session-stream-s5.md)记录了权限要求、48 组对照、60 分钟长跑、启停和恢复结果。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
 
 ## 1. 选型与范围
 
@@ -28,7 +28,7 @@
 
 ### 在任务中使用持续截图
 
-在一次性任务、触发任务或 [MCP 任务](../../ok/core/mcp_runner.py) 的 `run()` 中按需进入上下文。进入时建立新一代流，默认等待首帧最多 3 秒，可用 `first_frame_timeout` 指定。首帧用于启动验证，第一次调用 `wait_next()` 会等更新的帧。
+在一次性任务、触发任务或 [MCP 任务](../../ok/core/mcp_runner.py) 的 `run()` 中按需进入上下文。进入时建立新一代流，默认等待首帧最多 3 秒，可用 `first_frame_timeout` 指定。首帧用于启动验证，第一次调用 `wait_next()` 会等更新的帧。完整的[只读示例任务](../../examples/child_session_stream.py)演示了进入和退出上下文时的按需截图。
 
 ```python
 with self.capture_stream(first_frame_timeout=3.0) as stream:
