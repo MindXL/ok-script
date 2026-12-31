@@ -1,14 +1,20 @@
 """Capture and window state of a game running in a child session.
 
-The capture itself runs in the agent inside the child session (Windows Graphics Capture);
-frames arrive here over localhost TCP.
+The agent captures with Windows Graphics Capture. On-demand frames arrive over
+localhost TCP. A task can also open a dedicated shared-memory stream.
 """
 
 import threading
 import time
+from dataclasses import dataclass
+from typing import Callable
 
+from ok.child_session.client import StreamClient
 from ok.child_session.protocol import AgentError
+from ok.child_session.stream import StreamBusy, StreamStopped
 from ok.device.capture_methods.base import BaseCaptureMethod
+from ok.device.interaction_methods.child_session import ChildSessionInteraction
+from ok.util.handler import ExitEvent
 from ok.util.logger import Logger
 
 logger = Logger.get_logger(__name__)
@@ -124,6 +130,16 @@ class ChildSessionWindow:
         return f'ChildSessionWindow(hwnd={info.get("hwnd")}, {info.get("width")}x{info.get("height")})'
 
 
+@dataclass
+class _StreamOwner:
+    """Reserve the capture even while the client waits for its first frame."""
+
+    cancelled: ExitEvent
+    on_invalidated: Callable[[], None]
+    stream: StreamClient | None = None
+    closing: bool = False
+
+
 class ChildSessionCaptureMethod(BaseCaptureMethod):
     name = 'Child Session'
     description = 'Windows Graphics Capture inside the child session'
@@ -133,8 +149,91 @@ class ChildSessionCaptureMethod(BaseCaptureMethod):
         self.client = client
         self.hwnd_window = window
         self.exit_event = exit_event
+        self._stream_lock = threading.Lock()
+        self._stream_owner = None
+        self._closed = False
+
+    def is_stream_pair(self, interaction) -> bool:
+        return (not self._closed and self.client is not None
+                and isinstance(self.hwnd_window, ChildSessionWindow)
+                and self.hwnd_window.client is self.client
+                and isinstance(interaction, ChildSessionInteraction)
+                and interaction.capture is self and interaction.hwnd_window is self.hwnd_window
+                and interaction.client is self.client)
+
+    def start_stream(self, *, first_frame_timeout=3.0, on_invalidated, cancelled: ExitEvent) -> StreamClient:
+        with self._stream_lock:
+            if self._closed or self.exit_event.is_set() or cancelled.is_set():
+                raise StreamStopped('child-session capture stopped')
+            if self._stream_owner is not None:
+                raise StreamBusy('child-session capture already has a stream owner')
+            owner = self._stream_owner = _StreamOwner(cancelled, on_invalidated)
+
+        stream = None
+        try:
+            stream = self.client.start_stream(first_frame_timeout=first_frame_timeout, cancelled=cancelled,
+                                              on_invalidated=lambda: self._invalidate(owner))
+            stream.check_running()
+            with self._stream_lock:
+                if (self._stream_owner is not owner or owner.closing or self._closed
+                        or self.exit_event.is_set() or cancelled.is_set()):
+                    raise StreamStopped('child-session stream stopped during startup')
+                owner.stream = stream
+            return stream
+        except BaseException:
+            try:
+                self._invalidate(owner)
+            finally:
+                if stream is not None:
+                    stream.close()
+            raise
+
+    def _invalidate(self, owner, *, close=False):
+        # Keep the reservation until close returns. The client's own callback
+        # can run synchronously during close or arrive later on a heartbeat.
+        with self._stream_lock:
+            if self._stream_owner is not owner or owner.closing:
+                return
+            owner.closing = True
+        try:
+            if close and owner.stream is None:
+                owner.cancelled.set()
+            try:
+                owner.on_invalidated()
+            finally:
+                if close and owner.stream is not None:
+                    owner.stream.close()
+        finally:
+            with self._stream_lock:
+                self._stream_owner = None
+
+    def stop_stream(self, stream):
+        with self._stream_lock:
+            owner = self._stream_owner
+            if owner is None or stream is None or owner.stream is not stream:
+                return
+        self._invalidate(owner, close=True)
+
+    def update_stream_size(self, stream, image):
+        stream.check_running()
+        with self._stream_lock:
+            owner = self._stream_owner
+            if (self._closed or owner is None or owner.closing or owner.stream is not stream
+                    or owner.cancelled.is_set() or self.exit_event.is_set()):
+                raise StreamStopped('child-session stream is no longer active')
+            self._size = (image.shape[1], image.shape[0])
+
+    def close(self):
+        with self._stream_lock:
+            self._closed = True
+            owner = self._stream_owner
+        if owner is not None:
+            self._invalidate(owner, close=True)
 
     def do_get_frame(self):
+        # The agent handles debug readers without consuming the task's cursor.
+        if self._closed:
+            return None
         try:
             return self.client.frame()
         except AgentError as e:
@@ -142,10 +241,10 @@ class ChildSessionCaptureMethod(BaseCaptureMethod):
             return None
 
     def connected(self) -> bool:
-        return self.hwnd_window.exists
+        return not self._closed and self.hwnd_window.exists
 
     def clickable(self) -> bool:
-        return self.hwnd_window.exists
+        return self.connected()
 
     def get_abs_cords(self, x, y):
         return x, y

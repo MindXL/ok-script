@@ -4,8 +4,10 @@ import threading
 import time
 from concurrent.futures import Future
 
+from ok.child_session.stream import StreamStopped
 from ok.core.events import communicate
 from ok.core.notifications import alert_info
+from ok.task.capture_stream import StreamPaused
 from ok.task.exceptions import FinishedException, TaskDisabledException, WaitFailedException, CaptureException, \
     HotkeyConfigException, ExecutorBusyException
 from ok.util.GlobalConfig import basic_options
@@ -65,6 +67,9 @@ class ExecutorJob:
 
 
 class TaskExecutor:
+    _capture_stream = None
+    _capture_run = 0
+    _frame_epoch = 0
     _frame: object
     paused: bool
     pause_start: float
@@ -278,6 +283,9 @@ class TaskExecutor:
         return ocr_lib
 
     def nullable_frame(self):
+        stream = self._capture_stream
+        if stream is not None and not stream.has_live_frame():
+            return None
         return self._frame
 
     def enable_frame_snapshots(self):
@@ -293,9 +301,59 @@ class TaskExecutor:
         """
         with self.lock:
             snapshot = getattr(self, '_frame_snapshot', None)
+            epoch = self._frame_epoch
+            stream = self._capture_stream
         # Published snapshots are never mutated. Keep the reference alive while
         # copying without blocking queue operations on a potentially large image.
-        return (snapshot[0].copy(), snapshot[1]) if snapshot is not None else None
+        if snapshot is None:
+            return None
+        frame = snapshot[0].copy()
+        if stream is not None and not stream.has_live_frame():
+            return None
+        return (frame, snapshot[1]) if epoch == self._frame_epoch else None
+
+    def _clear_frame_cache_locked(self):
+        self._frame_epoch += 1
+        self._frame = self._last_frame = self._frame_snapshot = None
+        self._last_frame_time = 0
+
+    def _cancel_capture_stream(self, *, task=None, job=None, paused=False):
+        stream = self._capture_stream
+        if stream is not None and (task is None or stream.task is task) and (job is None or stream.job is job):
+            stream.stop(paused=paused)
+
+    def _finish_capture_stream(self):
+        """Expire deferred contexts too, even if this execution never entered one."""
+        self._capture_run += 1
+        stream = self._capture_stream
+        if stream is not None:
+            stream.finish()
+
+    def _publish_frame(self, frame, *, epoch=None, stream=None, check_recovery=None):
+        height, width = frame.shape[:2]
+        if height <= 0 or width <= 0:
+            logger.warning(f"captured wrong size frame: {width}x{height}")
+        captured_at = time.time()
+        snapshot = (frame.copy(), captured_at) if getattr(self, '_snapshot_enabled', False) else None
+        if stream is not None:
+            stream._check_active()
+        with self.lock:
+            # Copying can cross a device switch or an entire streaming scope.
+            if stream is not None:
+                if stream is not self._capture_stream or stream._cancelled.is_set():
+                    raise StreamStopped('capture stream invalidated during publication')
+            elif self._capture_stream is not None or epoch != self._frame_epoch:
+                return None
+            if check_recovery is not None:
+                # The old scope has detached, so changing devices during
+                # the snapshot copy no longer invalidates the epoch.
+                check_recovery()
+            self._frame = self._last_frame = frame
+            self._last_frame_time = captured_at
+            self._frame_snapshot = snapshot
+        if self.blur_overlay_processor:
+            self.blur_overlay_processor.next_frame(frame)
+        return frame
 
     def check_frame_and_resolution(self, supported_ratio, min_size, time_out=8.0, frame=None):
         if supported_ratio is None or min_size is None:
@@ -336,6 +394,10 @@ class TaskExecutor:
                 and self.interaction is not None and self.interaction.should_capture())
 
     def next_frame(self, time_out=6):
+        epoch = self._frame_epoch
+        stream = self._capture_stream
+        if stream is not None:
+            return stream.read_frame(timeout=time_out)
         self.reset_scene()
         start = time.time()
         while not self.exit_event.is_set():
@@ -351,19 +413,7 @@ class TaskExecutor:
                     busy_wait = min(busy_wait, max(0, time_out - (time.time() - start)))
                 frame = self.method.get_frame(busy_wait=busy_wait)
                 if frame is not None:
-                    height, width = frame.shape[:2]
-                    if height <= 0 or width <= 0:
-                        logger.warning(f"captured wrong size frame: {width}x{height}")
-                    self._frame = frame
-                    self._last_frame = frame
-                    self._last_frame_time = time.time()
-                    if getattr(self, '_snapshot_enabled', False):
-                        snapshot = (frame.copy(), self._last_frame_time)
-                        with self.lock:
-                            self._frame_snapshot = snapshot
-                    if self.blur_overlay_processor:
-                        self.blur_overlay_processor.next_frame(frame)
-                    return self._frame
+                    return self._publish_frame(frame, epoch=epoch)
             if time_out is not None and time.time() - start >= time_out:
                 return None
             sleep_time = 1
@@ -380,6 +430,9 @@ class TaskExecutor:
 
     @property
     def frame(self):
+        stream = self._capture_stream
+        if stream is not None:
+            return stream.read_frame(cached=True)
         while self.blocked_by_pause():
             self.sleep(1)
         if self.exit_event.is_set():
@@ -515,8 +568,11 @@ class TaskExecutor:
         if task is not None:
             if self.current_task != task:
                 raise Exception(f"Can only pause current task {self.current_task}")
+            task._paused = True
+            self._cancel_capture_stream(task=task, paused=True)
         elif not self.paused:
             self.paused = True
+            self._cancel_capture_stream(paused=True)
             self._wake_executor()
             communicate.executor_paused.emit(self.paused)
             self.reset_scene(check_enabled=False)
@@ -539,11 +595,14 @@ class TaskExecutor:
     def start(self):
         with self.lock:
             self._start_thread_locked()
-            if self.paused:
+            resumed = self.paused
+            if resumed:
                 self.paused = False
-                communicate.executor_paused.emit(self.paused)
                 self.pause_end_time += self.pause_start - time.time()
-            self._wake_executor()
+        self._wake_executor()
+        # Headless subscribers run synchronously and may reset the frame cache.
+        if resumed:
+            communicate.executor_paused.emit(False)
 
     @property
     def exclusive_owner(self):
@@ -584,6 +643,7 @@ class TaskExecutor:
         if job.future.done():
             return False
         job._cancel_requested.set()
+        self._cancel_capture_stream(job=job)
         self._wake_executor()
         return True
 
@@ -611,6 +671,9 @@ class TaskExecutor:
         job = self.current_job
         if job is not None and job.owner != owner:
             job._cancel_requested.set()
+        stream = self._capture_stream
+        if stream is not None and (stream.job is None or stream.job.owner != owner):
+            stream.stop()
         for task in list(self.onetime_tasks):
             if task.enabled:
                 task.disable()
@@ -632,6 +695,7 @@ class TaskExecutor:
         job = self.current_job
         if job is not None and job.owner == owner:
             job._cancel_requested.set()
+            self._cancel_capture_stream(job=job)
         self._wake_executor()
         communicate.executor_exclusive.emit(None)
         return True
@@ -654,9 +718,12 @@ class TaskExecutor:
         start = time.time()
         try:
             self.reset_scene(check_enabled=False)
-            result = job.fn()
+            try:
+                result = job.fn()
+            finally:
+                self._finish_capture_stream()
         except BaseException as e:
-            if isinstance(e, TaskDisabledException):
+            if isinstance(e, (TaskDisabledException, StreamPaused)):
                 logger.info(f'{job} cancelled')
             elif not isinstance(e, (FinishedException, SystemExit)):
                 logger.error(f'{job} raised', e)
@@ -716,7 +783,10 @@ class TaskExecutor:
     def reset_scene(self, check_enabled=True):
         if check_enabled:
             self.check_enabled()
-        self._frame = None
+        with self.lock:
+            if self._capture_stream is not None and not self.is_executor_thread():
+                return
+            self._frame = None
         if self.scene:
             self.scene.reset()
 
@@ -873,11 +943,11 @@ class TaskExecutor:
                         self.device_manager.stop_hwnd()
                         time.sleep(5)
                         communicate.quit.emit()
-            except TaskDisabledException:
-                logger.info(f"TaskDisabledException, continue {task}")
+            except (TaskDisabledException, StreamPaused) as stop:
+                logger.info(f"{type(stop).__name__}, continue {task}")
                 if not is_trigger_task:
-                    # A one-time task that raised TaskDisabledException itself
-                    # is finished; trigger tasks keep their enabled setting.
+                    # An uncaught pause ends this run without triggering the
+                    # error/exit path. Trigger tasks keep their enabled setting.
                     task.disable()
                 self._finish_task(task, is_trigger_task)
                 communicate.notification.emit('Stopped', task.name, False,
@@ -926,6 +996,7 @@ class TaskExecutor:
         self.destroy()
 
     def _finish_task(self, task, is_trigger_task):
+        self._finish_capture_stream()
         if self.current_task is None and not task.running:
             return
         task.running = False
@@ -936,6 +1007,7 @@ class TaskExecutor:
     def stop(self):
         logger.info('stop')
         self.exit_event.set()
+        self._cancel_capture_stream()
         self._wake_executor()
 
     def destroy(self):
@@ -947,6 +1019,7 @@ class TaskExecutor:
                 return
             self._destroyed = True
         logger.info(f'Executor destroy')
+        self._cancel_capture_stream()
         with self.lock:
             jobs, self._job_queue = self._job_queue, []
         for job in jobs:

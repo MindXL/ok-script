@@ -91,6 +91,14 @@ config = {
 
 Adapt this example. BitBlt and PostMessage are initial candidates, not proof of target compatibility. Register a completed task as `['task_module', 'Task']` in `onetime_tasks`, using an import path available to both launchers.
 
+### Windows ChildSession
+
+When the project uses a child session, preserve its startup device policy. Once connected, verify that both capture and interaction use the same ChildSession and that the target is foreground inside that session. Test on-demand capture and input first. Continuous capture is optional per task via [`self.capture_stream()`](../develop/references/child-session-stream.md). It needs no separate capture backend or global switch.
+
+If opening a stream fails, check that both the installed client and the running Agent support streaming. For `WinError 5` while creating the `Global\` shared memory mapping, check the **main process** token for `SeCreateGlobalPrivilege`. Elevating only the child Agent cannot grant that privilege to the creator. Check the actual GUI and MCP launch contexts separately, as they may run with different privileges.
+
+### Template matching
+
 If the task needs named template matching, add `template_matching` with
 `'template_folder': str(ROOT / 'assets' / 'templates')` and the project's matching
 settings. Keep an existing `coco_feature_json` entry when packed assets are still
@@ -109,7 +117,7 @@ Starting a GUI replaces the registered console owner for the same working direct
 
 ## Verify against the real target
 
-Start the development launcher and inspect an MCP screenshot for a complete, current target image. Test reset, left/right clicks, keys, or other required input against observable UI changes. Prioritize PostMessage, checking background operation while the target is unfocused or covered and confirming that foreground focus and the cursor remain undisturbed. Do not infer minimized-window support from those checks.
+Start the development launcher and inspect an MCP screenshot for a complete, current target image. Test reset, left/right clicks, keys, or other required input against observable UI changes. For desktop background interaction, prioritize PostMessage, checking background operation while the target is unfocused or covered and confirming that foreground focus and the cursor remain undisturbed. Do not infer minimized-window support from those checks.
 
 If capture is cropped or stale, inspect backend behavior and DPI/coordinate scaling before changing recognition code. For a legacy application, a child-only `HIGHDPIAWARE` compatibility environment may help; apply it only when verified, rather than globally changing Windows settings.
 

@@ -208,25 +208,117 @@ class Agent:
         self._capture = None
         self._capture_hwnd = 0
         self._capture_lock = threading.Lock()
+        self._stream_lock = threading.Condition()
+        self._worker = None
         from ok.child_session.agent_input import Input
+        from ok.child_session.stream_input import AgentInputs
         self.input = Input(log, self.window)
+        self._inputs = AgentInputs(self)
         config = protocol.read_json(protocol.config_file(project_dir)) or {}
         self.window.configure(config.get('window') or {})
         self.close_apps = [name.lower() for name in config.get('close_apps') or []]
 
     # --- capture --------------------------------------------------------------
 
-    def frame(self):
-        with self._capture_lock:
+    def _close_capture(self):
+        if self._capture is not None:
+            self._capture.close()
+            self._capture = None
+
+    def validate_target(self, spec):
+        import win32gui
+        import win32process
+        if (spec.session_id != self.session or win_api.session_state(self.session) != 'Active'
+                or spec.hwnd != self.window.hwnd
+                or win32process.GetWindowThreadProcessId(spec.hwnd)[1] != spec.pid
+                or self.window.client_size() != (spec.width, spec.height)
+                or win32gui.GetForegroundWindow() != spec.hwnd):
+            raise ValueError('stream target changed or lost focus')
+
+    def release_stream_inputs(self, worker):
+        self._inputs.release(worker=worker)
+
+    def _stream_command(self, owner, cmd, req):
+        from ok.child_session.stream_worker import StreamWorker
+
+        if cmd == 'stream_start':
+            spec = protocol.parse_stream_request(req)
+            with self._stream_lock:
+                worker = self._worker
+                if self.exit_event.is_set():
+                    return {'error': 'agent stopping'}
+                if worker and worker.spec.generation == spec.generation:
+                    if worker.owner is not owner or worker.spec != spec:
+                        return {'error': 'stream generation already used'}
+                elif worker and worker.thread.is_alive():
+                    return {'error': 'capture stream busy'}
+                else:
+                    worker = StreamWorker(self, owner, spec)
+                    worker.start()
+                    self._worker = worker
+                    self._stream_lock.notify_all()
+        else:
+            with self._stream_lock:
+                worker = self._worker
+                if (not worker or worker.owner is not owner
+                        or req.get('generation') != worker.spec.generation.hex()):
+                    return {'error': 'unknown capture stream'}
+            if cmd == 'stream_stop':
+                worker.stop()
+        return worker.status()
+
+    def _stop_stream(self, owner=None):
+        with self._stream_lock:
+            worker = self._worker
+        if worker and (owner is None or worker.owner is owner) and worker.thread.is_alive():
+            worker.stop()
+
+    def _active_worker(self):
+        # Under _stream_lock, retain ownership through native teardown even
+        # if a bounded stop already returned to the controlling connection.
+        if self._worker and self._worker.thread.is_alive():
+            return self._worker
+
+    def frame(self, *, recovery=None):
+        # Reserve a turn under the same gate as stream_start. Queued callers
+        # switch to snapshots when a writer takes over from an in-flight frame.
+        with self._stream_lock:
+            while not self.exit_event.is_set():
+                worker = self._active_worker()
+                if recovery is not None and (worker or not self._worker or self._worker.spec != recovery):
+                    raise ValueError('original stream has not released capture or was replaced')
+                if worker:
+                    break
+                if self._capture_lock.acquire(blocking=False):
+                    break
+                if recovery is not None:
+                    raise ValueError('capture busy during recovery')
+                self._stream_lock.wait()
+            else:
+                return None
+        if worker is not None:
+            return worker.latest()
+        try:
+            if recovery is not None:
+                self.validate_target(recovery)
             if self._capture is None or self._capture_hwnd != self.window.hwnd:
-                if self._capture is not None:
-                    self._capture.close()
+                self._close_capture()
                 from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
                 self._capture = WindowsGraphicsCaptureMethod(self.window)
                 self._capture_hwnd = self.window.hwnd
             # The capture composites the overlay windows listed in window.hwnds.
             self.window.refresh_overlays()
-            return self._capture.do_get_frame_wait(2)
+            image = self._capture.do_get_frame_wait(2)
+            if recovery is not None:
+                self.validate_target(recovery)
+                with self._stream_lock:
+                    if self.exit_event.is_set() or self._worker.spec != recovery:
+                        raise ValueError('stream replaced during recovery')
+            return image
+        finally:
+            with self._stream_lock:
+                self._capture_lock.release()
+                self._stream_lock.notify_all()
 
     # --- windows in this session ---------------------------------------------
 
@@ -243,12 +335,14 @@ class Agent:
 
     def window_info(self):
         import win32gui
+        import win32process
         hwnd = self.window.hwnd
         info = {'session': self.session, 'elevated': self.elevated, 'hwnd': hwnd, 'exists': bool(hwnd)}
         if hwnd:
             width, height = self.window.client_size()
             foreground = win32gui.GetForegroundWindow()
-            info.update(title=win32gui.GetWindowText(hwnd), width=width, height=height,
+            info.update(pid=win32process.GetWindowThreadProcessId(hwnd)[1],
+                        title=win32gui.GetWindowText(hwnd), width=width, height=height,
                         foreground=foreground == hwnd,
                         foreground_window=None if foreground == hwnd else {
                             'class': win32gui.GetClassName(foreground) if foreground else '',
@@ -317,13 +411,21 @@ class Agent:
 
     # --- commands -------------------------------------------------------------
 
-    def handle(self, cmd, req):
-        hwnd = self.window.hwnd
+    def handle(self, cmd, req, *, connection=None):
         if cmd in ('hello', 'ping'):
-            return {'ok': True, 'version': AGENT_VERSION, 'session': self.session, 'elevated': self.elevated}, None
+            return {'ok': True, 'version': AGENT_VERSION, 'session': self.session, 'elevated': self.elevated,
+                    'capabilities': [protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY]}, None
+        if cmd == 'stream_input':
+            return self._inputs.bound(req, connection), None
         if cmd == 'configure':
-            self.window.configure(req.get('window') or {})
+            with self._stream_lock:
+                while self._capture_lock.locked() and not self._active_worker() and not self.exit_event.is_set():
+                    self._stream_lock.wait()
+                if self._active_worker() or self.exit_event.is_set():
+                    return {'error': 'capture stream busy'}, None
+                self.window.configure(req.get('window') or {})
             return {'ok': True}, None
+        hwnd = self.window.hwnd
         if cmd == 'window_info':
             return self.window_info(), None
         if cmd == 'top_windows':
@@ -335,11 +437,12 @@ class Agent:
             os.startfile(req['path'], **kwargs)
             self.log(f'launched {req["path"]} {req.get("args") or ""}')
             return {'ok': True}, None
-        if cmd == 'frame':
+        if cmd in ('frame', 'stream_recover_frame'):
             if not hwnd:
                 return {'error': 'game window not found in the child session'}, None
             import numpy as np
-            frame = self.frame()
+            recovery = protocol.parse_stream_request(req) if cmd == 'stream_recover_frame' else None
+            frame = self.frame(recovery=recovery)
             if frame is None:
                 return {'ok': False, 'w': 0, 'h': 0}, None
             frame = np.ascontiguousarray(frame)
@@ -347,29 +450,13 @@ class Agent:
         if cmd == 'close_windows':
             return {'closed': self.close_windows(req['cls'], req.get('title_contains'))}, None
         if cmd == 'front':
-            return {'ok': self.input.bring_to_front(hwnd)}, None
-        input_commands = {
-            'click': lambda: self.input.click(hwnd, req.get('x', -1), req.get('y', -1), req.get('key', 'left'),
-                                              req.get('down_time', 0.05)),
-            'mouse_down': lambda: self.input.mouse_down(hwnd, req.get('x', -1), req.get('y', -1),
-                                                        req.get('key', 'left')),
-            'mouse_up': lambda: self.input.mouse_up(hwnd, req.get('key', 'left')),
-            'move': lambda: self.input.move(hwnd, req['x'], req['y']),
-            'move_relative': lambda: self.input.move_relative(hwnd, req['dx'], req['dy']),
-            'scroll': lambda: self.input.scroll(hwnd, req.get('x', -1), req.get('y', -1), req['amount']),
-            'swipe': lambda: self.input.swipe(hwnd, req['from_x'], req['from_y'], req['to_x'], req['to_y'],
-                                              req.get('duration', 0.5), req.get('settle_time', 0)),
-            'key_down': lambda: self.input.key_down(hwnd, req['key']),
-            'key_up': lambda: self.input.key_up(hwnd, req['key']),
-            'send_key': lambda: self.input.send_key(hwnd, req['key'], req.get('down_time', 0.02)),
-            'input_text': lambda: self.input.input_text(hwnd, req['text']),
-        }
-        if cmd in input_commands:
-            if not hwnd and cmd not in ('mouse_up', 'key_up'):
+            return {'ok': self._inputs.front(hwnd)}, None
+        if cmd in protocol.INPUT_COMMANDS:
+            if not hwnd and cmd not in protocol.RELEASE_COMMANDS:
                 return {'error': 'game window not found in the child session'}, None
             from ok.child_session.agent_input import NotInFront
             try:
-                input_commands[cmd]()
+                self._inputs.ordinary(hwnd, cmd, req)
             except NotInFront as e:
                 self.log(f'{cmd} not sent: {e}')
                 return {'error': str(e)}, None
@@ -404,6 +491,8 @@ class Agent:
     def serve_connection(self, conn):
         reader = conn.makefile('rb')
         authed = False
+        control = False
+        stream_input = False
         try:
             while not self.exit_event.is_set():
                 line = reader.readline()
@@ -417,17 +506,37 @@ class Agent:
                         return
                     authed = True
                 try:
-                    reply, payload = self.handle(cmd, req)
+                    if cmd in ('stream_start', 'stream_status', 'stream_stop'):
+                        control = True
+                        conn.settimeout(protocol.STREAM_IDLE_TIMEOUT)
+                        reply, payload = self._stream_command(conn, cmd, req), None
+                    elif control:
+                        reply, payload = {'error': 'dedicated stream connection'}, None
+                    elif cmd == 'stream_input':
+                        stream_input = True
+                        reply, payload = self.handle(cmd, req, connection=conn)
+                    else:
+                        reply, payload = self.handle(cmd, req)
                 except Exception as e:
-                    self.log(f'command {cmd} failed: {e!r}')
-                    reply, payload = {'error': f'{cmd} failed: {e!r}'}, None
+                    reason = type(e).__name__ if control or cmd == 'stream_input' else repr(e)
+                    self.log(f'command {cmd} failed: {reason}')
+                    reply, payload = {'error': f'{cmd} failed: {reason}'}, None
+                    if cmd == 'stream_input':
+                        reply['unknown'] = True
                 protocol.send_message(conn, reply, payload)
                 if cmd == 'quit' or cmd == 'restart':
                     return
         except (OSError, ValueError) as e:
             self.log(f'connection closed: {e!r}')
         finally:
-            conn.close()
+            try:
+                if control:
+                    self._stop_stream(conn)
+                if stream_input:
+                    self._inputs.release(connection=conn)
+            finally:
+                reader.close()
+                conn.close()
 
     def serve(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -462,8 +571,16 @@ class Agent:
                     os.remove(protocol.agent_file(self.project_dir))
                 except OSError:
                     pass
-            if self._capture is not None:
-                self._capture.close()
+            self.exit_event.set()
+            self._stop_stream()
+            if self._capture_lock.acquire(timeout=1):
+                try:
+                    self._close_capture()
+                finally:
+                    self._capture_lock.release()
+            cleanup = self._inputs.release()
+            if cleanup is not None:
+                cleanup.join(1)
             self.log('agent stopped')
 
 

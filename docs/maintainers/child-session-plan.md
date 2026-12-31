@@ -24,6 +24,9 @@ Host ok-script (main session)                     Child session (same user)
 Tasks stay unchanged: they see a normal capture method, interaction and a window
 adapter, the same way the browser device works today.
 
+For the proposed opt-in continuous WGC stream, see the
+[shared-memory capture plan](child-session-stream.md).
+
 ## Phase 0: feasibility spike (gate)
 
 Standalone scripts, no framework changes. Stop and rethink if any check fails.

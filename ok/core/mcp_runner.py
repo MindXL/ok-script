@@ -17,6 +17,7 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 
 from ok.core.code_runner import capture_output
+from ok.task.capture_stream import StreamPaused
 from ok.task.exceptions import TaskDisabledException
 from ok.task.task import BaseTask, TriggerTask
 from ok.util.logger import Logger
@@ -366,14 +367,19 @@ class McpTaskRunner:
                         return repr(result.value)[:2000]
                     return None if result is None else repr(result)[:2000]
                 finally:
-                    if self.executor.current_task is task:
-                        self.executor.current_task = None
-                    if task is not None:
-                        task.running = False
-                        task._enabled = False
-                        # Cleanup must finish before the job resolves and ownership
-                        # is released, including when reset or verification failed.
-                        task.on_destroy()
+                    try:
+                        # Revoke even a manually entered context before on_destroy
+                        # or the job's completion callbacks can observe its frames.
+                        self.executor._finish_capture_stream()
+                    finally:
+                        if self.executor.current_task is task:
+                            self.executor.current_task = None
+                        if task is not None:
+                            task.running = False
+                            task._enabled = False
+                            # Cleanup must finish before the job resolves and ownership
+                            # is released, including when reset or verification failed.
+                            task.on_destroy()
 
     def _finished(self, run_id, owner, future):
         with self._lock:
@@ -384,7 +390,7 @@ class McpTaskRunner:
                 # requested, report that fact rather than implying a rollback.
                 record['state'] = ('cancelled' if record['state'] == 'stopping'
                                    and record['operation'] != 'reload_tasks' else 'succeeded')
-            except (CancelledError, TaskDisabledException):
+            except (CancelledError, TaskDisabledException, StreamPaused):
                 record['state'] = 'cancelled'
             except BaseException as error:
                 record['state'] = 'failed'

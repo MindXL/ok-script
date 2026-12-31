@@ -1,12 +1,16 @@
 import os
 import socket
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 import numpy as np
 
 from ok.child_session import host, protocol
+from ok.child_session.stream import StreamBusy, StreamStopped
 from ok.device.DeviceManager import DeviceManager
+from ok.util.handler import ExitEvent
 
 
 class FakeClient:
@@ -189,6 +193,107 @@ class TestChildSessionWindow(unittest.TestCase):
         window = ChildSessionWindow(client, Mock())
         self.assertFalse(window.exists)
         self.assertEqual(0, window.width)
+
+
+class TestChildSessionCaptureStream(unittest.TestCase):
+    def setUp(self):
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
+        self.client = Mock()
+        self.client.frame.return_value = np.zeros((12, 17, 3), np.uint8)
+        exit_event = ExitEvent()
+        self.window = ChildSessionWindow(self.client, exit_event)
+        self.capture = ChildSessionCaptureMethod(self.client, self.window, exit_event)
+        self.invalidated = Mock()
+        self.addCleanup(self.capture.close)
+
+    def start(self):
+        return self.capture.start_stream(cancelled=ExitEvent(), on_invalidated=self.invalidated)
+
+    def test_pair_requires_matching_capture_window_and_client(self):
+        from ok.device.interaction_methods.child_session import ChildSessionInteraction
+        interaction = ChildSessionInteraction(self.capture, self.window)
+        self.assertTrue(self.capture.is_stream_pair(interaction))
+        for other in (Mock(), ChildSessionInteraction(Mock(), self.window, self.client),
+                      ChildSessionInteraction(self.capture, Mock(), self.client),
+                      ChildSessionInteraction(self.capture, self.window, Mock())):
+            self.assertFalse(self.capture.is_stream_pair(other))
+        self.window.client = Mock()
+        self.assertFalse(self.capture.is_stream_pair(interaction))
+        self.window.client = self.client
+        self.capture.close()
+        self.assertFalse(self.capture.is_stream_pair(interaction))
+        self.client.start_stream.assert_not_called()
+
+    def test_on_demand_readers_do_not_consume_and_stale_stop_cannot_revoke_next_stream(self):
+        self.client.start_stream.side_effect = [Mock(), Mock()]
+        stream = self.start()
+        notify_old = self.client.start_stream.call_args.kwargs['on_invalidated']
+
+        def close():
+            notify_old()
+            with self.assertRaises(StreamBusy):
+                self.start()
+
+        stream.close.side_effect = close
+        with self.assertRaises(StreamBusy):
+            self.start()
+        self.assertIs(self.client.frame.return_value, self.capture.get_frame(busy_wait=5))
+        stream.wait_next.assert_not_called()
+        self.capture.stop_stream(stream)
+        stream.close.assert_called_once_with()
+        self.invalidated.assert_called_once_with()
+
+        current = self.start()
+        self.capture.stop_stream(stream)
+        notify_old()
+        current.close.assert_not_called()
+        self.invalidated.assert_called_once_with()
+        self.capture.update_stream_size(current, np.zeros((22, 33, 3), np.uint8))
+        with self.assertRaises(StreamStopped):
+            self.capture.update_stream_size(stream, self.client.frame.return_value)
+        self.assertEqual((33, 22), (self.capture.width, self.capture.height))
+        self.client.start_stream.call_args.kwargs['on_invalidated']()  # heartbeat loss
+        with self.assertRaises(StreamStopped):
+            self.capture.update_stream_size(current, self.client.frame.return_value)
+        self.assertEqual(2, self.invalidated.call_count)
+
+    def test_start_failure_releases_reservation_and_keeps_on_demand_capture(self):
+        self.client.start_stream.side_effect = [protocol.AgentError('unsupported'), Mock()]
+        with self.assertRaisesRegex(protocol.AgentError, 'unsupported'):
+            self.start()
+        self.invalidated.assert_called_once_with()
+        self.assertIs(self.client.frame.return_value, self.capture.get_frame())
+        stream = self.start()
+        stream.check_running.side_effect = StreamStopped()
+        with self.assertRaises(StreamStopped):
+            self.capture.update_stream_size(stream, np.zeros((22, 33, 3), np.uint8))
+        self.assertEqual((17, 12), (self.capture.width, self.capture.height))
+
+    def test_close_cancels_first_frame_and_rejects_a_late_client(self):
+        opening = threading.Event()
+        late = Mock()
+
+        def start_stream(*, cancelled, on_invalidated, first_frame_timeout):
+            late.close.side_effect = on_invalidated
+            opening.set()
+            self.assertTrue(cancelled.wait(2))
+            return late
+
+        self.client.start_stream.side_effect = start_stream
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.start)
+            self.assertTrue(opening.wait(2))
+            with self.assertRaises(StreamBusy):
+                self.start()
+            self.capture.close()
+            with self.assertRaises(StreamStopped):
+                future.result(timeout=2)
+        self.capture.close()
+        with self.assertRaises(StreamStopped):
+            self.start()
+        late.close.assert_called_once_with()
+        self.invalidated.assert_called_once_with()
+        self.client.start_stream.assert_called_once()
 
 
 class FakeDesktop:

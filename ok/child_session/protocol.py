@@ -19,10 +19,56 @@ import tempfile
 
 PROTOCOL_VERSION = 1
 HOST = '127.0.0.1'
+STREAM_CAPABILITY = 'frame_stream_v1'
+STREAM_INPUT_CAPABILITY = 'frame_stream_input_v1'
+STREAM_IDLE_TIMEOUT = 10
+RELEASE_COMMANDS = frozenset({'key_up', 'mouse_up'})
+INPUT_COMMANDS = RELEASE_COMMANDS | {'click', 'mouse_down', 'move', 'move_relative', 'scroll',
+                                    'swipe', 'key_down', 'send_key', 'input_text'}
 
 
 class AgentError(Exception):
     """The agent replied with an error, or could not be reached."""
+
+
+class InputOutcomeUnknown(AgentError):
+    """Input may already have taken effect. Never retry it automatically."""
+
+
+def stream_request(spec) -> dict:
+    """The generation also identifies all four named kernel objects."""
+    return dict(generation=spec.generation.hex(), layout=1, capacity=spec.capacity,
+                session_id=spec.session_id, pid=spec.pid, hwnd=spec.hwnd,
+                width=spec.width, height=spec.height)
+
+
+def parse_stream_request(req: dict):
+    from .stream import StreamSpec
+
+    generation = req.get('generation')
+    if not isinstance(generation, str) or not re.fullmatch('[0-9a-f]{32}', generation):
+        raise ValueError('invalid stream generation')
+    spec = StreamSpec(req.get('session_id'), req.get('pid'), req.get('hwnd'),
+                      req.get('width'), req.get('height'), bytes.fromhex(generation))
+    if (type(req.get('layout')) is not int or req['layout'] != 1
+            or type(req.get('capacity')) is not int or req['capacity'] != spec.capacity):
+        raise ValueError('invalid stream layout or capacity')
+    return spec
+
+
+def decision_request(packet, expires_ns: int) -> dict:
+    return dict(stream_request(packet.spec), seq=packet.seq, capture_ns=packet.capture_ns, expires_ns=expires_ns)
+
+
+def parse_decision(req: dict):
+    if not isinstance(req, dict):
+        raise ValueError('missing decision frame')
+    spec = parse_stream_request(req)
+    seq, capture, expires = (req.get(key) for key in ('seq', 'capture_ns', 'expires_ns'))
+    if (any(type(value) is not int or not 0 < value < 1 << 64 for value in (seq, capture, expires))
+            or expires <= capture):
+        raise ValueError('invalid decision sequence or lifetime')
+    return spec, seq, capture, expires
 
 
 def state_dir() -> str:
@@ -102,7 +148,11 @@ def read_message(reader):
     if not line:
         raise ConnectionError('agent closed the connection')
     message = json.loads(line)
-    length = int(message.get('len') or 0)
+    if not isinstance(message, dict):
+        raise ValueError('invalid agent reply')
+    length = message.get('len', 0)
+    if type(length) is not int or length < 0:
+        raise ValueError('invalid agent payload length')
     payload = b''
     while len(payload) < length:
         chunk = reader.read(length - len(payload))

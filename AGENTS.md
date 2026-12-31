@@ -18,6 +18,12 @@ For requests such as "install ok-script and set up its environment", start with 
 
 For maintenance of this repository, use [commit instructions](docs/maintainers/commit.md), [release instructions](docs/maintainers/release.md), and [translation instructions](docs/maintainers/translations.md) when relevant. These documents are not consumer skills or MCP resources.
 
+## ChildSession Frame Transport
+
+Use the production `Global\` namespace for the frame mapping, mutex and events in code, tests, benchmarks and temporary scripts. Never substitute `Local\`. If the host lacks permission to create the mapping, run the checks with an elevated host through Windows UAC. If elevation is unavailable, record the blocked checks separately.
+
+For live acceptance, run the host and Agent in separate Windows sessions under the same user. Verify both session IDs and use only the dedicated cross-session run directory for results. Keep offline regression results separate.
+
 ## Python Environment
 
 When running Python commands in this repository, prefer the repository virtual environment if it exists.

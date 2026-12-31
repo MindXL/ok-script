@@ -1,10 +1,39 @@
+import ast
 import os
 import subprocess
 import sys
 import unittest
+from importlib.util import resolve_name
+from pathlib import Path
 
 
 class TestHeadlessImports(unittest.TestCase):
+    def test_runtime_does_not_import_test_or_benchmark_code(self):
+        # Check lazy imports inside functions too. ok.test is a public helper
+        # for downstream tests, so only its own modules may depend on it.
+        root = Path(__file__).resolve().parents[1]
+        forbidden = {'tests', 'benchmarks', 'diagnostics', 'examples', 'ok.agent_resources.examples', 'ok.test', 'pytest'}
+        forbidden.update(p.stem for p in (root / 'benchmarks').glob('child_session_*.py'))
+        prefixes = tuple(f'{name}.' for name in forbidden)
+        violations = []
+        for path in (root / 'ok').rglob('*.py'):
+            relative = path.relative_to(root)
+            if relative.parts[1] == 'test':
+                continue
+            package = '.'.join(relative.parent.parts)
+            for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    module = resolve_name('.' * node.level + (node.module or ''), package)
+                    names = [f'{module}.{alias.name}' for alias in node.names]
+                else:
+                    continue
+                for name in names:
+                    if name in forbidden or name.startswith(prefixes):
+                        violations.append(f'{relative}:{node.lineno} imports {name}')
+        self.assertEqual([], violations)
+
     def test_core_imports_without_qt_packages(self):
         source = (
             "import sys; "

@@ -39,6 +39,9 @@ class Input:
 
     # The agent's GameWindow: its overlay windows (top_hwnd_class) count as the game.
     window = None
+    # Set only during a serialized, decision-bound command. Legacy input still
+    # has its usual foreground recovery and timing.
+    guard = None
 
     def __init__(self, log=None, window=None):
         from pynput import keyboard, mouse
@@ -116,6 +119,8 @@ class Input:
                 root = win32gui.GetAncestor(under, win32con.GA_ROOT) if under else 0
             except Exception:
                 root = 0
+            if not root and self.guard is not None:
+                return 0
             if root and not self._is_game(root, hwnd):
                 return root
         return None
@@ -181,11 +186,40 @@ class Input:
     def _front(self, hwnd, x=-1, y=-1):
         """Input goes only to the game: bring it in front (with nothing over the target
         point) or raise NotInFront so the caller sees why nothing happened."""
+        if self.guard is not None:
+            # A lost foreground invalidates a decision. Never dismiss dialogs,
+            # send Alt or raise a window to make that decision usable again.
+            return
         point = self._screen(hwnd, x, y) if x >= 0 and y >= 0 else None
         if not self.bring_to_front(hwnd, point):
             import win32gui
             raise NotInFront(f'game window is not in front '
                              f'(foreground: {self._describe(win32gui.GetForegroundWindow())})')
+
+    def _before(self, hwnd, point=None, *, down=None):
+        """Last check before each effect. Releases must always be allowed."""
+        if self.guard is not None:
+            blocker = self._blocker(hwnd, point)
+            self.guard.check()
+            if blocker is not None:
+                raise NotInFront('stream input blocked')
+            self.guard.submitted = True
+            if down is not None:
+                # The driver can raise after sending a press. Keep its cleanup
+                # even if the caller never gets as far as a try/finally.
+                self.guard.pending = down
+
+    def _sleep(self, seconds):
+        if self.guard is None or seconds <= .025:
+            time.sleep(seconds)
+            return
+        # A long key hold must not defer release until the original deadline.
+        end = time.monotonic() + seconds
+        while seconds > .025:
+            time.sleep(.025)
+            self.guard.check()
+            seconds = end - time.monotonic()
+        time.sleep(max(0, seconds))
 
     def _screen(self, hwnd, x, y):
         import win32gui
@@ -214,84 +248,111 @@ class Input:
 
     def _land(self, hwnd, x, y):
         sx, sy = self._screen(hwnd, x, y)
-        self.mouse.position = (sx - 1, sy)
-        time.sleep(0.02)
-        self.mouse.position = (sx, sy)
-        time.sleep(HOVER_SETTLE)
+        self._position(hwnd, (sx - 1, sy))
+        self._sleep(0.02)
+        self._position(hwnd, (sx, sy))
+        self._sleep(HOVER_SETTLE)
+
+    def _position(self, hwnd, point):
+        self._before(hwnd, point)
+        self.mouse.position = point
+
+    def _press_mouse(self, hwnd, key, x=-1, y=-1):
+        button = self._button(key)
+        point = self.mouse.position if self.guard is not None else None
+        if point is not None and x >= 0 and y >= 0 and point != self._screen(hwnd, x, y):
+            raise NotInFront('pointer moved during stream input')
+        self._before(hwnd, point, down=('mouse_up', key))
+        self.mouse.press(button)
 
     # --- mouse ----------------------------------------------------------------
 
     def click(self, hwnd, x=-1, y=-1, key='left', down_time=0.05):
-        self._front(hwnd, x, y)
-        if x >= 0 and y >= 0:
-            self._land(hwnd, x, y)
-        button = self._button(key)
-        self.mouse.press(button)
-        time.sleep(max(down_time, 0.01))
-        self.mouse.release(button)
+        self.mouse_down(hwnd, x, y, key)
+        try:
+            self._sleep(max(down_time, 0.01))
+        finally:
+            self.mouse_up(hwnd, key)
 
     def mouse_down(self, hwnd, x=-1, y=-1, key='left'):
         self._front(hwnd, x, y)
         if x >= 0 and y >= 0:
             self._land(hwnd, x, y)
-        self.mouse.press(self._button(key))
+        self._press_mouse(hwnd, key, x, y)
 
     def mouse_up(self, hwnd, key='left'):
         self.mouse.release(self._button(key))
+        if self.guard is not None:
+            self.guard.released('mouse_up', key)
 
     def move(self, hwnd, x, y):
         self._front(hwnd, x, y)
-        self.mouse.position = self._screen(hwnd, x, y)
+        self._position(hwnd, self._screen(hwnd, x, y))
 
     def move_relative(self, hwnd, dx, dy):
         """Relative move (camera). Windows pointer acceleration scales it."""
         self._front(hwnd)
+        self._before(hwnd)
         self.mouse.move(int(dx), int(dy))
 
     def scroll(self, hwnd, x, y, amount):
         self._front(hwnd, x, y)
         if x >= 0 and y >= 0:
-            self.mouse.position = self._screen(hwnd, x, y)
-            time.sleep(0.01)
+            self._position(hwnd, self._screen(hwnd, x, y))
+            self._sleep(0.01)
         sign = 1 if amount > 0 else -1
         for _ in range(abs(int(amount))):
+            self._before(hwnd, self.mouse.position if self.guard is not None else None)
             self.mouse.scroll(0, sign)
-            time.sleep(0.001)
+            self._sleep(0.001)
 
     def swipe(self, hwnd, from_x, from_y, to_x, to_y, duration=0.5, settle_time=0):
         """Drag with the left button; duration in seconds. See ok.device.interaction_methods.drag."""
         from ok.device.interaction_methods.drag import perform_drag
         self._front(hwnd, from_x, from_y)
-        button = self._button('left')
 
         def move(x, y):
-            self.mouse.position = self._screen(hwnd, x, y)
+            self._position(hwnd, self._screen(hwnd, x, y))
 
         perform_drag(from_x, from_y, to_x, to_y, duration, settle_time=settle_time, move_held=move,
                      move=lambda x, y: self._land(hwnd, x, y),
-                     down=lambda x, y: self.mouse.press(button),
-                     up=lambda x, y: self.mouse.release(button))
+                     down=lambda x, y: self._press_mouse(hwnd, 'left', x, y),
+                     up=lambda x, y: self.mouse_up(hwnd), sleep=self._sleep)
 
     # --- keyboard -------------------------------------------------------------
 
     def key_down(self, hwnd, key):
         self._front(hwnd)
         if is_mouse_button(key):
-            self.mouse.press(self._button(key))
+            self._press_mouse(hwnd, key)
         else:
-            self.keyboard.press(self._key(key))
+            value = self._key(key)
+            self._before(hwnd, down=('key_up', key))
+            self.keyboard.press(value)
 
     def key_up(self, hwnd, key):
         if is_mouse_button(key):
-            self.mouse.release(self._button(key))
+            self.mouse_up(hwnd, key)
         else:
             self.keyboard.release(self._key(key))
+            if self.guard is not None:
+                self.guard.released('key_up', key)
 
     def send_key(self, hwnd, key, down_time=0.02):
         self.key_down(hwnd, key)
-        time.sleep(max(down_time, 0.01))
-        self.key_up(hwnd, key)
+        try:
+            self._sleep(max(down_time, 0.01))
+        finally:
+            self.key_up(hwnd, key)
 
     def input_text(self, hwnd, text):
         self._front(hwnd)
-        self.keyboard.type(str(text))
+        if self.guard is None:
+            self.keyboard.type(str(text))
+            return
+        # Match pynput's text control codes, checking each press separately.
+        controls = {'\n': 'enter', '\r': 'enter', '\t': 'tab'}
+        for char in str(text):
+            key = controls.get(char, char)
+            self.key_down(hwnd, key)
+            self.key_up(hwnd, key)

@@ -7,13 +7,17 @@ import time
 import numpy as np
 
 from ok.child_session import protocol
-from ok.child_session.protocol import AgentError
+from ok.child_session.protocol import AgentError, InputOutcomeUnknown
+from ok.child_session.stream import FrameStream, StaleDecision, StreamError, StreamSpec, StreamStopped
+from ok.util.handler import ExitEvent
 from ok.util.logger import Logger
 
 logger = Logger.get_logger(__name__)
 
 CONNECT_TIMEOUT = 3
 CALL_TIMEOUT = 15
+STREAM_CALL_TIMEOUT = 3
+HEARTBEAT_INTERVAL = protocol.STREAM_IDLE_TIMEOUT / 4
 
 
 class AgentClient:
@@ -25,6 +29,7 @@ class AgentClient:
         self._sock = None
         self._reader = None
         self._agent = None
+        self._hello = None
         self.last_error = None
 
     def agent_info(self):
@@ -33,6 +38,11 @@ class AgentClient:
 
     def close(self):
         with self._lock:
+            if self._reader is not None:
+                try:
+                    self._reader.close()
+                except OSError:
+                    pass
             if self._sock is not None:
                 try:
                     self._sock.close()
@@ -41,43 +51,56 @@ class AgentClient:
             self._sock = None
             self._reader = None
             self._agent = None
+            self._hello = None
 
-    def _connect(self):
+    def _connect(self, timeout=CALL_TIMEOUT):
         info = self.agent_info()
         if not info or not info.get('port'):
             raise AgentError('child-session agent is not running')
-        if self._sock is not None and self._agent == (info.get('pid'), info.get('port')):
+        identity = (info.get('pid'), info.get('port'), info.get('token'))
+        if self._sock is not None and self._agent == identity:
             return
         self.close()
         try:
             sock = socket.create_connection((protocol.HOST, int(info['port'])), timeout=CONNECT_TIMEOUT)
         except OSError as e:
             raise AgentError(f'cannot reach the child-session agent: {e}') from e
-        sock.settimeout(CALL_TIMEOUT)
-        reader = sock.makefile('rb')
-        protocol.send_message(sock, {'cmd': 'hello', 'token': info.get('token'),
-                                     'version': protocol.PROTOCOL_VERSION})
-        reply, _ = protocol.read_message(reader)
-        if reply.get('error'):
-            sock.close()
-            raise AgentError(reply['error'])
-        self._sock, self._reader = sock, reader
-        self._agent = (info.get('pid'), info.get('port'))
+        self._sock = sock
+        try:
+            sock.settimeout(timeout)
+            self._reader = sock.makefile('rb')
+            reply, _ = self._exchange('hello', token=info.get('token'), version=protocol.PROTOCOL_VERSION)
+            if reply.get('error'):
+                raise AgentError(reply['error'])
+        except BaseException:
+            self.close()
+            raise
+        self._hello = reply
+        self._agent = identity
         logger.info(f'connected to child-session agent pid={info.get("pid")} session={reply.get("session")} '
                     f'elevated={reply.get("elevated")}')
+
+    def _exchange(self, cmd, **kwargs):
+        protocol.send_message(self._sock, dict(kwargs, cmd=cmd))
+        return protocol.read_message(self._reader)
 
     def request(self, cmd: str, **kwargs):
         """Send one command; returns ``(reply, payload)``. Raises AgentError."""
         with self._lock:
+            if cmd in protocol.INPUT_COMMANDS or cmd in ('front', 'stream_input'):
+                try:
+                    self._connect()
+                except (OSError, ValueError) as exc:
+                    raise AgentError('child-session input handshake failed') from exc
+                return self._input_once(cmd, **kwargs)
             for attempt in (1, 2):
                 try:
                     self._connect()
-                    protocol.send_message(self._sock, dict(kwargs, cmd=cmd))
-                    reply, payload = protocol.read_message(self._reader)
+                    reply, payload = self._exchange(cmd, **kwargs)
                     break
                 except (OSError, ConnectionError, ValueError) as e:
                     self.close()
-                    if attempt == 2:
+                    if attempt == 2 or cmd.startswith('stream_'):
                         self.last_error = str(e)
                         raise AgentError(f'child-session agent call {cmd} failed: {e}') from e
             if reply.get('error'):
@@ -85,6 +108,67 @@ class AgentClient:
                 raise AgentError(reply['error'])
             self.last_error = None
             return reply, payload
+
+    def _input_once(self, cmd, **kwargs):
+        # From sendall onwards, even a failed write may have reached the agent.
+        # Input never enters the ordinary request retry loop.
+        try:
+            reply, payload = self._exchange(cmd, **kwargs)
+            error = reply.get('error')
+            accepted = reply.get('ok') is True and 'error' not in reply
+            rejected = (reply.get('ok', False) is False and isinstance(error, str) and bool(error.strip()))
+            if cmd == 'front' and reply.get('ok') is False and 'error' not in reply:
+                rejected = True  # Legacy foreground query returns a boolean.
+            if payload or reply.get('unknown', False) is not False or not (accepted or rejected):
+                raise ValueError('unconfirmed input')
+        except (OSError, ValueError) as exc:
+            self.close()
+            action = kwargs.get('action') if cmd == 'stream_input' else cmd
+            self.last_error = f'child-session {action} outcome unknown, input was not retried'
+            logger.error(self.last_error)
+            raise InputOutcomeUnknown(self.last_error) from exc
+        if error:
+            self.last_error = error
+            raise AgentError(error)
+        self.last_error = None
+        return reply, payload
+
+    def stream_input(self, stream, packet, expires_ns, action, params, *, check_current):
+        """Preflight and submit on the ordinary input socket, without reconnecting mid-action."""
+        release = action in protocol.RELEASE_COMMANDS
+        if action not in protocol.INPUT_COMMANDS:
+            raise ValueError('invalid stream input command')
+        spec = stream.spec
+        if packet.spec != spec:
+            raise StaleDecision('decision frame belongs to a different stream')
+        decision = protocol.decision_request(packet, expires_ns)
+        with self._lock:
+            try:
+                self._connect()
+                if (self._agent != stream._control._agent or self._hello.get('session') != spec.session_id):
+                    raise StreamStopped('child-session agent changed')
+                if protocol.STREAM_INPUT_CAPABILITY not in (self._hello.get('capabilities') or ()):
+                    raise AgentError('agent does not support decision-bound input')
+                if stream._input_socket is not None and stream._input_socket is not self._sock:
+                    raise StreamStopped('stream input connection changed')
+                if not release:
+                    # ChildSessionWindow.info() can be cached for a second.
+                    window, _ = self._exchange('window_info')
+                    if (not window.get('exists') or not window.get('foreground')
+                            or window.get('session') != spec.session_id or window.get('pid') != spec.pid
+                            or window.get('hwnd') != spec.hwnd or window.get('width') != spec.width
+                            or window.get('height') != spec.height):
+                        raise StreamStopped('stream target changed or lost focus')
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise AgentError('stream input preflight failed') from exc
+            # The task may have been paused or replaced while queued on this
+            # connection or during the target query. Never hold a frame mutex.
+            check_current()
+            if not release and not packet.capture_ns <= time.perf_counter_ns() < expires_ns:
+                raise StaleDecision('decision frame expired')
+            stream._input_socket = self._sock
+            return self._input_once('stream_input', action=action, params=params, decision=decision)[0]
 
     def call(self, cmd: str, **kwargs) -> dict:
         return self.request(cmd, **kwargs)[0]
@@ -101,6 +185,22 @@ class AgentClient:
             return None
         return np.frombuffer(payload, np.uint8).reshape(reply['h'], reply['w'], 3)
 
+    def recover_frame(self, spec: StreamSpec):
+        """One fresh on-demand capture, only after the named writer has exited."""
+        reply, payload = self.request('stream_recover_frame', **protocol.stream_request(spec))
+        if (reply.get('ok') is not True or reply.get('w') != spec.width or reply.get('h') != spec.height
+                or len(payload) != spec.payload_size):
+            raise StreamStopped('could not recover a fresh frame for the original target')
+        return np.frombuffer(payload, np.uint8).reshape(spec.height, spec.width, 3)
+
+    def start_stream(self, first_frame_timeout=3.0, *, on_invalidated=None, cancelled: ExitEvent | None = None):
+        """Open an independent control connection. Cancellation covers startup.
+
+        The owner closes the returned stream to interrupt subsequent waits.
+        on_invalidated runs once, possibly on the heartbeat thread.
+        """
+        return StreamClient(self.project_dir, first_frame_timeout, on_invalidated=on_invalidated, cancelled=cancelled)
+
     def wait_until_reachable(self, timeout: float, exit_event=None, cancelled=None) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -110,3 +210,184 @@ class AgentClient:
                 return True
             time.sleep(1)
         return False
+
+
+class StreamClient:
+    """One connection and generation. Never retry commands on a new socket."""
+
+    def __init__(self, project_dir, first_frame_timeout, *, on_invalidated=None, cancelled=None):
+        self._control = AgentClient(project_dir)
+        # Bind at the first guarded action. The device owns the socket.
+        self._input_socket = None
+        self._closed = threading.Event()
+        self._callback_lock = threading.Lock()
+        self._on_invalidated = on_invalidated
+        self._frames = None
+        self._accepted = False
+        self.last_status = None
+        self._heartbeat = threading.Thread(target=self._monitor, name='ChildStreamHeartbeat', daemon=True)
+        try:
+            self._start(first_frame_timeout, cancelled)
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, timeout, cancelled):
+        def check_cancelled():
+            if cancelled is not None and cancelled.is_set():
+                raise StreamStopped('stream startup cancelled')
+
+        if not 0 <= timeout <= threading.TIMEOUT_MAX:
+            raise ValueError('invalid first frame timeout')
+        check_cancelled()
+        try:
+            self._control._connect(timeout=STREAM_CALL_TIMEOUT)
+        except (OSError, ValueError) as e:
+            raise AgentError('stream handshake failed') from e
+        hello = self._control._hello
+        if protocol.STREAM_CAPABILITY not in (hello.get('capabilities') or ()):
+            raise AgentError('child-session agent does not support frame streaming')
+        check_cancelled()
+        window = self._call('window_info')
+        if (not window.get('exists') or not window.get('foreground')
+                or window.get('session') != hello.get('session')):
+            raise AgentError('stream requires a foreground game window in the agent session')
+        try:
+            self.spec = StreamSpec(window.get('session'), window.get('pid'), window.get('hwnd'),
+                                   window.get('width'), window.get('height'))
+        except ValueError as e:
+            raise AgentError('invalid stream target') from e
+        check_cancelled()
+        self._frames = FrameStream.create(self.spec)
+        check_cancelled()
+        reply = self._call('stream_start', **protocol.stream_request(self.spec))
+        self._accepted = True
+        if reply.get('state') not in ('starting', 'running'):
+            raise AgentError(f"agent failed to start the stream: {reply.get('error_type') or reply.get('state')}")
+        self._heartbeat.start()
+        # Consume the probe. The task's first wait must still get a fresh frame.
+        # Before start_stream returns the owner can't close this client yet.
+        # Bind the stop event directly so cancellation interrupts either wait
+        # (slot mutex or new frame), without polling or shortening the timeout.
+        if cancelled is not None:
+            cancelled.bind_stop(self._frames)
+        try:
+            first = self.wait_next(timeout=timeout)
+        except StreamStopped as exc:
+            # A failed heartbeat also notifies the task, which sets the same
+            # cancellation event. Preserve the agent's startup error in that case.
+            if not self._closed.is_set():
+                check_cancelled()
+            # A native startup failure can signal stop before the next heartbeat.
+            try:
+                self.status()
+            except (StreamStopped, AgentError):
+                pass
+            reason = self.last_status.get('error_type')
+            if reason:
+                raise StreamStopped(f'stream startup failed: {reason}') from exc
+            raise
+        finally:
+            if cancelled is not None:
+                cancelled.unbind_stop(self._frames)
+        check_cancelled()
+        if first is None:
+            raise StreamError('timed out waiting for the first frame')
+
+    def _call(self, cmd, **kwargs):
+        try:
+            reply, _ = self._control._exchange(cmd, **kwargs)
+        except (OSError, ValueError) as e:
+            self._control.close()
+            raise AgentError(f'{cmd} connection failed') from e
+        if reply.get('error'):
+            raise AgentError(reply['error'])
+        if cmd != 'window_info':
+            if reply.get('ok') is not True:
+                raise AgentError(f'{cmd} failed')
+            self.last_status = reply
+        return reply
+
+    def _monitor(self):
+        while not self._closed.wait(HEARTBEAT_INTERVAL):
+            try:
+                self.status()
+            except (AgentError, StreamStopped):
+                return
+
+    def status(self):
+        try:
+            return self._query_status()
+        finally:
+            if self._closed.is_set():
+                self._notify_invalidated()
+
+    def _query_status(self):
+        with self._control._lock:
+            if self._closed.is_set():
+                raise StreamStopped('stream closed')
+            try:
+                reply = self._call('stream_status', generation=self.spec.generation.hex())
+            except AgentError:
+                self._revoke()
+                raise
+            if reply.get('state') not in ('starting', 'running'):
+                self._revoke()
+            return reply
+
+    def _notify_invalidated(self):
+        # A heartbeat failure and an explicit close may race. Never call the
+        # owner with a socket or transport lock held.
+        with self._callback_lock:
+            callback, self._on_invalidated = self._on_invalidated, None
+        if callback is not None:
+            try:
+                callback()
+            except Exception as error:
+                logger.error(f'stream invalidation callback failed: {type(error).__name__}')
+
+    def check_running(self):
+        """Check the local stop event without a control round trip."""
+        if self._closed.is_set():
+            raise StreamStopped('stream closed')
+        self._frames.check_running()
+
+    def latest(self):
+        return self._frames.latest()
+
+    def wait_next(self, after_seq=None, min_capture_ns=None, *, timeout):
+        return self._frames.wait_next(after_seq, min_capture_ns, timeout=timeout)
+
+    def _revoke(self):
+        self._closed.set()
+        try:
+            if self._frames is not None:
+                self._frames.close()
+        finally:
+            self._control.close()
+
+    def close(self):
+        # Wake local readers before waiting for a pending status exchange.
+        self._closed.set()
+        try:
+            if self._frames is not None:
+                self._frames.stop()
+        finally:
+            self._notify_invalidated()
+            with self._control._lock:
+                try:
+                    if self._accepted and self._control._sock is not None:
+                        self._call('stream_stop', generation=self.spec.generation.hex())
+                except AgentError:
+                    # Disconnect also revokes ownership on the agent.
+                    pass
+                finally:
+                    self._revoke()
+        if self._heartbeat.is_alive():
+            self._heartbeat.join(STREAM_CALL_TIMEOUT)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

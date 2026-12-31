@@ -1,5 +1,5 @@
 """Smoke test the installed wheel with python -I, without a game or display."""
-from importlib.metadata import version
+from importlib.metadata import distribution
 import os
 from pathlib import Path
 import sys
@@ -9,10 +9,16 @@ import numpy as np
 from ok import _native
 
 
-assert version("ok-script") == os.environ["OK_SCRIPT_BUILD_VERSION"]
+dist = distribution("ok-script")
+assert dist.version == os.environ["OK_SCRIPT_BUILD_VERSION"]
+assert dist.files
+tools = {"benchmarks", "diagnostics", "examples", "tests"}
+unexpected = [str(path) for path in dist.files if path.parts[0] in tools]
+assert not unexpected, f"Repository tools shipped as packages: {unexpected}"
 root = Path(_native.__file__).resolve().parent
 assert root.is_relative_to(Path(sys.prefix).resolve()), root
 assert (root / "agent_resources/.agents/skills/setup-env/SKILL.md").is_file()
+assert (root / "agent_resources/examples/mcp_observe.py").is_file()
 if sys.platform == "win32":
     native = _native.native
     assert native is not None, "Native extension failed to import"

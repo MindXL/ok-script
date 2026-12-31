@@ -444,8 +444,12 @@ public:
         auto interop = winrt::get_activation_factory<cap::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         check_hresult(interop->CreateForWindow(reinterpret_cast<HWND>(hwnd),
             winrt::guid_of<cap::GraphicsCaptureItem>(), winrt::put_abi(item)));
-        size = item.Size();
-        pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(device, format, 2, size);
+        auto initial_size = item.Size();
+        {
+            std::lock_guard lock(mutex);
+            size = initial_size;
+        }
+        pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(device, format, 2, initial_size);
         session = pool.CreateCaptureSession(item);
         // Request the source cadence on systems exposing the interval control.
         if (auto timing = session.try_as<cap::IGraphicsCaptureSession5>()) {
@@ -576,7 +580,9 @@ PYBIND11_MODULE(ok_script_native, m) {
     });
     py::class_<Session, std::shared_ptr<Session>>(m, "WGCSession")
         .def(py::init<>())
-        .def("start", &Session::start)
+        // Device creation and StartCapture must not stall Python control
+        // or input threads while a stream is opening.
+        .def("start", &Session::start, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("frame_size", &Session::frame_size)
         .def("set_crop", &Session::set_crop)
         .def("stats", &Session::stats)

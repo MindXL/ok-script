@@ -63,6 +63,16 @@ Use `unittest.TestCase` and `unittest.mock` for branches that do not require cap
 
 For a confirmation dialog, mock `find_one`, `click`, and `sleep`, supply a checkbox and confirmation button as detections, then invoke the application's real dialog method. Assert that it clicks the checkbox before confirming. A separate absent-dialog case should return without clicks.
 
+## ChildSession streaming
+
+Use `TaskTestCase` with saved images for recognition. Its image backend cannot open a [ChildSession stream](../develop/references/child-session-stream.md). To exercise the real task loop, patch `task.capture_stream` with a `MagicMock` and configure `stream = task.capture_stream.return_value.__enter__.return_value`. Supply a finite `stream.wait_next.side_effect` sequence of packets with distinct images, increasing `seq` and `capture_ns`, and occasional `None` timeouts.
+
+- Verify a timeout causes no action on cached pixels. Check that `input_for` receives the exact packet used for recognition and assert actions on the returned input object.
+- Simulate `StaleDecision` and verify a new observation precedes any retry. Simulate `InputOutcomeUnknown` separately and verify the task stops or checks the outcome before issuing another action.
+- Exercise interruption during a held input. Check release on the same input object and context exit. If the task falls back to `recover_frame()`, verify it exits the stream first and makes no decision from the old image.
+
+For live acceptance, run the owning task on paired ChildSession capture and input. Verify fresh frames, the visible effect of each action, and return to on-demand capture after exit. Check stop and restart with a fresh stream.
+
 ## Run and verify
 
 Follow [use-venv](../use_venv/SKILL.md). Run from the application's root using its environment so task imports and relative fixture paths resolve. Install its test dependencies through its normal requirements or lockfile when needed.

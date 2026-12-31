@@ -43,9 +43,13 @@ Use existing task functions through `self.get_task_by_class(ExistingTask)` when 
 
 Prefer visual geometry, color classification, and template matching for regular controls and small digits. Use OCR when the target requires it, rather than introducing it by default. Inspect captured pixels, coordinate scaling, and UI timing before changing recognition thresholds. Verify decisions from visible UI; do not substitute hidden application state or process memory for a requested visual algorithm.
 
+## Choose how to capture frames
+
+Use on-demand `self.next_frame()` for ordinary tasks. For continuous observation such as combat, camera feedback, or tracking in a Windows ChildSession, read [ChildSession streaming](references/child-session-stream.md) before using `self.capture_stream()`. It covers fresh frames, input tied to a decision frame, and recovery after interruption. Keep ChildSession capture and input paired even when testing background interaction.
+
 ## Run, observe, modify
 
-1. Establish working capture and each required input action on the real target. Prioritize PostMessage for background interaction and verify actual effects; a successful API call does not establish that the target reacted. For Windows access-denied errors, ineffective gestures, or a foreground fallback, read [Windows input validation](references/windows-input.md) before changing input modes.
+1. Establish working capture and each required input action on the real target. For desktop background interaction, prioritize PostMessage and verify actual effects. A successful API call does not establish that the target reacted. For Windows input access-denied errors, ineffective gestures, or a foreground fallback, read [Windows input validation](references/windows-input.md) before changing input modes.
 2. Put milestone logs, screenshots, bounded waits, and assertions in task code. MCP provides `self.artifact_directory` for per-attempt results; normal task screenshots use the configured screenshot folder. Save evidence around failures before resetting.
 3. Submit the task path with `run_task`. Poll `get_run_status` until `succeeded`, `failed`, or `cancelled`. Inspect local `run.log`, `status.json`, task output, and screenshots. Background-thread logs may be in the application's normal log files.
 4. Use `screenshot()` for additional observations. It captures fresh frames when idle; while a task runs it saves the latest cached frame. Inspect `captured_at` and `cached`. Before the first captured frame there may be no image. Capture again through task code when fresh evidence is needed; normal task screenshots can finish writing asynchronously.
