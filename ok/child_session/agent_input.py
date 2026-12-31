@@ -1,4 +1,4 @@
-"""Input inside the child session, with pynput (SendInput).
+"""Input inside the child session, with pynput and native relative mouse moves.
 
 This module only runs in the agent, inside the child session. SendInput there goes to
 the child session's own input queue, so the user's real mouse and keyboard are never
@@ -39,8 +39,8 @@ class Input:
 
     # The agent's GameWindow: its overlay windows (top_hwnd_class) count as the game.
     window = None
-    # Set only during a serialized, decision-bound command. Legacy input still
-    # has its usual foreground recovery and timing.
+    # Set during a decision-bound command or a native relative move. Legacy
+    # ordinary input still has its usual foreground recovery and timing.
     guard = None
 
     def __init__(self, log=None, window=None):
@@ -294,6 +294,12 @@ class Input:
         self._front(hwnd)
         self._before(hwnd)
         self.mouse.move(int(dx), int(dy))
+
+    def move_relative_native(self, hwnd, dx, dy, no_coalesce):
+        from ok.child_session.relative_mouse import send_relative_mouse
+        if self.guard is None:
+            raise NotInFront('native relative mouse input requires a target check')
+        send_relative_mouse(dx, dy, no_coalesce=no_coalesce, before_send=lambda: self._before(hwnd))
 
     def scroll(self, hwnd, x, y, amount):
         self._front(hwnd, x, y)

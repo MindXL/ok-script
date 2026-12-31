@@ -73,6 +73,14 @@ Use `TaskTestCase` with saved images for recognition. Its image backend cannot o
 
 For live acceptance, run the owning task on paired ChildSession capture and input. Verify fresh frames, the visible effect of each action, and return to on-demand capture after exit. Check stop and restart with a fresh stream.
 
+## ChildSession native relative moves
+
+Exercise the task's [native relative input](../develop/references/child-session-stream.md#native-relative-input) decisions with mocked interactions. For ordinary calls, inspect `task.executor.interaction.move_relative_native`. For bound calls, inspect `stream.input_for.return_value.move_relative_native` and verify that the ordinary interaction stays unused.
+
+- Check the signed integer deltas, direction and any explicit `no_coalesce` keyword. Use `assert_called_once_with` for a single decision. Simulate a successful return of `None` followed by delayed or missing visual feedback. Check that the task observes again or stops without repeating the move.
+- From `ok.child_session.protocol`, use `AgentError` as a mock side effect for missing support, a foreground refusal or an explicit `SendInput` failure. Test its subclass `InputOutcomeUnknown` separately for a lost reply after submission. Assert that neither path reports success or calls the old `move_relative`. Check stream exit on bound errors and no replay after an unknown outcome.
+- For live checks, keep the target foreground in the child session and verify the expected effect on new frames. Record the input result separately from the application's response. If the target exposes message diagnostics, count `WM_MOUSEMOVE` and relative Raw Input separately.
+
 ## Run and verify
 
 Follow [use-venv](../use_venv/SKILL.md). Run from the application's root using its environment so task imports and relative fixture paths resolve. Install its test dependencies through its normal requirements or lockfile when needed.

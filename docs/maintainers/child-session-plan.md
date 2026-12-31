@@ -26,6 +26,8 @@ adapter, the same way the browser device works today.
 
 For the proposed opt-in continuous WGC stream, see the
 [shared-memory capture plan](child-session-stream.md).
+For opt-in relative mouse movement in the agent, see the
+[native relative input proposal](child-session-relative-input.md).
 
 ## Phase 0: feasibility spike (gate)
 

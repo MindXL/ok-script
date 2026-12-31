@@ -1,11 +1,11 @@
 """The ChildSession interaction: input for a game running in the child session.
 
-Every call is forwarded to the agent, which performs it with pynput inside the child
-session (``ok/child_session/agent_input.py``). Nothing here touches the host's mouse or
-keyboard. Coordinates are game client coordinates.
+The agent performs input inside the child session using pynput or native relative
+mouse events. Nothing here touches the host's mouse or keyboard. Absolute coordinates
+are game client coordinates.
 """
 
-from ok.child_session.protocol import AgentError
+from ok.child_session.protocol import RELATIVE_MOUSE_COMMAND, AgentError, validate_relative_mouse
 from ok.device.interaction_methods.base import BaseInteraction
 from ok.util.logger import Logger
 
@@ -43,6 +43,8 @@ class ChildSessionInteraction(BaseInteraction):
         try:
             return self.client.call(cmd, **kwargs)
         except AgentError as e:
+            if cmd == RELATIVE_MOUSE_COMMAND:
+                raise
             logger.error(f'child session {cmd} failed: {e}')
             return None
 
@@ -64,6 +66,11 @@ class ChildSessionInteraction(BaseInteraction):
 
     def move_relative(self, dx, dy):
         self._call('move_relative', dx=int(dx), dy=int(dy))
+
+    def move_relative_native(self, dx: int, dy: int, *, no_coalesce: bool = False) -> None:
+        """Submit one Windows relative mouse event. Refusals and unknown outcomes propagate."""
+        validate_relative_mouse(dx, dy, no_coalesce)
+        self._call(RELATIVE_MOUSE_COMMAND, dx=dx, dy=dy, no_coalesce=no_coalesce)
 
     def scroll(self, x, y, scroll_amount):
         self._call('scroll', x=int(x), y=int(y), amount=int(scroll_amount))

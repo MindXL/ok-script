@@ -76,13 +76,16 @@ class StreamWorker:
             raise StreamStopped('stream target or generation changed')
         self._check_health()
         with self._lock:
-            if self._state != 'running' or self._cancelled():
+            if self._state != 'running':
                 raise StreamStopped('stream stopped or target unavailable')
+            # Even the zero-timeout Win32 stop poll can yield the input thread.
+            self._stream.check_running()
+            if self._cancelled():
+                raise StreamStopped('agent stopping')
             if seq < self._last_input_seq or not self._stream.was_published(seq, capture_ns):
                 raise StreamError('decision frame is stale or unknown')
             if not capture_ns <= time.perf_counter_ns() < expires_ns:
                 raise StreamError('decision frame expired')
-            self._stream.check_running()
             self._last_input_seq = seq
 
     def _revoke(self, error=None):

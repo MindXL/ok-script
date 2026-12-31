@@ -53,9 +53,10 @@ The child session uses the `windows` section to find and start the game, includi
   (`ok/child_session/agent.py`) directly into the child session via a one-shot
   `SYSTEM` scheduled task using the session's linked elevated token, so the agent
   starts in seconds already elevated with **no UAC prompt inside the child session**.
-- The agent finds the game window, captures it with Windows Graphics Capture, and
-  sends input with pynput, all inside the child session. ok-script talks to it over
-  localhost with a random token.
+- The agent finds the game window and captures it with Windows Graphics Capture.
+  It uses pynput for ordinary controls and Win32 `SendInput` for native relative
+  mouse moves, all inside the child session. ok-script talks to it over localhost
+  with a random token.
 - While the child session signs in, ok-script briefly suppresses Windows `Run`
   startup entries (`DisableCurrentUserRun` / `DisableLocalMachineRun`) and the agent
   also closes any remaining configured startup apps (QQ, OneDrive, ...) in the child
@@ -64,6 +65,82 @@ The child session uses the `windows` section to find and start the game, includi
 - **View only** blocks your mouse and keyboard from reaching the session while the
   agent runs, so a hand over the view cannot disturb a task.
 
+## Native relative mouse input
+
+Use `move_relative_native(dx, dy, *, no_coalesce=False)` on a ChildSession
+interaction when the game needs relative mouse events. The existing task method
+`self.move_relative(x, y)` positions the pointer at fractions of the client width
+and height. The interaction's `move_relative(dx, dy)` still uses pynput.
+
+For an ordinary move, pass the deltas chosen by your task directly to the
+interaction. Both examples use a task-defined `effect_visible(image)` check.
+
+```python
+self.executor.interaction.move_relative_native(dx, dy)
+feedback = self.next_frame()
+if feedback is None or not self.effect_visible(feedback):
+    raise AssertionError("Move sent but effect unconfirmed")
+```
+
+For a decision based on continuous capture, use the interaction bound to the
+exact packet you analyzed. The current task opens the stream on its executor
+thread with paired ChildSession capture and input. It supplies
+`decide_move(image)` and chooses the wait timeout and maximum frame age in
+seconds. The age limit starts at capture.
+
+```python
+import time
+
+with self.capture_stream() as stream:
+    packet = stream.wait_next(timeout=timeout)
+    if packet is not None:
+        dx, dy = self.decide_move(packet.image)
+        inputs = stream.input_for(packet, max_age=max_age)
+        inputs.move_relative_native(dx, dy, no_coalesce=True)
+        after_move = time.perf_counter_ns()
+        feedback = stream.wait_next(min_capture_ns=after_move, timeout=timeout)
+        if feedback is None or not self.effect_visible(feedback.image):
+            raise AssertionError("Move sent but effect unconfirmed")
+```
+
+- Use signed 32-bit Python integers in Windows relative input units. Positive
+  `dx` moves right and positive `dy` moves down. Zero is valid on either or both
+  axes. The agent submits one event without reading, centering or restoring the
+  pointer. Windows pointer settings can affect the resulting pixel distance.
+- The optional keyword-only boolean `no_coalesce=True` asks Windows to keep
+  `WM_MOUSEMOVE` messages separate. Raw Input delivery and the game's response
+  need independent verification. Invalid values, including floats and boolean
+  deltas, raise `ValueError` before sending.
+- Keep the exact target window in the foreground inside the child session.
+  The agent rechecks the window and process before submission and never takes
+  focus for these moves. The bound path also checks the session, window size,
+  stream and decision frame.
+- The host checks for `relative_mouse_v1` on the current input connection.
+  Bound moves also require `frame_stream_input_v1` and a running capture stream
+  (`frame_stream_v1`). Missing support raises `AgentError` before the action
+  is sent. Update the framework and restart the agent with matching support.
+
+### Handle the result
+
+A normal return (`None`) confirms that Windows accepted one event. Focus can
+still change after the last check. A timeout on the first `wait_next` skips
+the move. A timeout after submission leaves the effect unconfirmed. If the
+application needs more time, keep observing within a deadline without
+repeating the move.
+
+- On `ok.child_session.stream.StaleDecision`, discard the decision and analyze
+  a new packet. On `StreamStopped`, exit the context and recheck the target
+  before opening a new stream.
+- Catch `InputOutcomeUnknown` before its parent `AgentError` (both from
+  `ok.child_session.protocol`), or let it stop the task. A lost or inconsistent
+  reply can mean the move already happened. The client closes the input
+  connection. Never resend the move. Establish the outcome from fresh
+  observations before making another decision.
+- Other `AgentError` exceptions report a failure, including a confirmed
+  `SendInput` return of zero even with `WinError 0`. Check the reported cause
+  before proceeding. For either input error on a bound move, leave the stopped
+  stream context. Never substitute an unbound call or the old movement method.
+
 ## Limitations
 
 - Tasks that call Win32 functions or Pynput on the host directly (for example to
@@ -71,4 +148,3 @@ The child session uses the `windows` section to find and start the game, includi
   Use the task's interaction methods instead.
 - The game's own popup windows (for example a web announcement page) are separate
   windows and can cover the game; tasks should handle them as usual.
-- Relative mouse moves are scaled by Windows pointer acceleration.

@@ -1,4 +1,4 @@
-"""Windows lab for child_session_stream.py. Run peers from the two installed wheels."""
+"""Windows lab for the stream and relative mouse benchmarks. Run peers from installed wheels."""
 
 import os
 import subprocess
@@ -40,7 +40,20 @@ def installed():
         require(Path(module.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()),
                 f'expected an installed wheel, loaded {module.__file__}')
     return dict(version=version('ok-script'), native=Path(native.__file__).name,
+                isolated=bool(sys.flags.isolated), protocol_path=protocol.__file__, native_path=native.__file__,
                 session=win_api.current_session_id(), pid=os.getpid(), admin=win_api.is_elevated())
+
+
+def check_child(child, state):
+    """Bind the run to an existing child of this console and the same interactive user."""
+    import win32api
+    import win32ts
+
+    require(child and child != win_api.current_session_id() and win_api.child_session_id() == child
+            and win_api.session_state(child) == state, f'expected the original {state} child session')
+    domain, name = (win32ts.WTSQuerySessionInformation(None, child, field)
+                    for field in (win32ts.WTSDomainName, win32ts.WTSUserName))
+    require(f'{domain}\\{name}'.casefold() == win32api.GetUserNameEx(2).casefold(), 'wrong child user')
 
 
 def _view(folder):
@@ -158,9 +171,22 @@ def result(folder, role, path, timeout=20):
     return wait_for(check, f'no {role} result', timeout)
 
 
+def wait_exit(folder, role, pid):
+    # Let the window unregister Raw Input and the Agent close WGC before
+    # scheduled() reaps any remaining task instances.
+    import psutil
+
+    wait_for(lambda: not psutil.pid_exists(pid), f'{role} still running', 5)
+    error = folder / f'{role}-error.txt'
+    if error.exists():
+        raise RuntimeError(error.read_text(encoding='utf-8'))
+
+
 @contextmanager
-def target_window(folder, child):
-    with scheduled(folder, sys.executable, child, False, HERE / 'child_session_target.py', '--directory', folder):
+def target_window(folder, child, *, mouse=False):
+    options = ['--mouse'] if mouse else []
+    with scheduled(folder, sys.executable, child, False, HERE / 'child_session_target.py',
+                   '--directory', folder, *options):
         status = result(folder, 'target', folder / 'target.json')
         require(win_api.process_session_id(status['pid']) == child and status['foreground'],
                 'test window did not acquire foreground in the child session')
@@ -168,6 +194,8 @@ def target_window(folder, child):
             yield status
         finally:
             configure(folder, stop=True)
+            if mouse:
+                wait_exit(folder, 'target', status['pid'])
 
 
 def configure(folder, **kwargs):
@@ -196,7 +224,8 @@ def _send_command(path, data):
 @contextmanager
 def agent_client(folder, python, child, target, elevated=True):
     folder.mkdir()
-    with scheduled(folder, python, child, elevated, __file__, 'agent', folder, child, target['pid'], target['hwnd']):
+    with scheduled(folder, python, child, elevated, __file__, 'agent', folder, child, target['pid'], target['hwnd'],
+                   int('mouse' in target)):
         build = result(folder, 'agent', folder / 'build.json')
         require(build['session'] == child and build['admin'] == elevated, 'unexpected agent token')
         client = AgentClient(str(folder))
@@ -210,6 +239,8 @@ def agent_client(folder, python, child, target, elevated=True):
             try:
                 client.try_call('quit')
                 wait_for(lambda: not state_file.exists(), 'agent did not quit', 5)
+                if 'mouse' in target:
+                    wait_exit(folder, 'agent', build['pid'])
             finally:
                 client.close()
                 if (protocol.read_json(state_file) or {}).get('pid') == build['pid']:
@@ -224,7 +255,43 @@ def host_probe(folder, python, role):
         return data
 
 
-def _agent(folder, child, pid, hwnd):
+def _guard_mouse(agent, focused):
+    """Extra lab checks for both installed versions, including unguarded legacy moves."""
+    import win32gui
+    from ok.child_session.agent_input import NotInFront
+
+    info = agent.window_info
+    before = agent.input._before
+    positions = []
+
+    def window_info():
+        data = info()
+        require(focused(data['hwnd']), 'test target changed or lost focus')
+        data['window_class'] = win32gui.GetClassName(data['hwnd'])
+        return data
+
+    def checked(hwnd, point=None, *, down=None):
+        # For the optional setup move, check the destination. For relative
+        # input, check the current hit target and leave room for acceleration.
+        pos = win32gui.GetCursorPos() if point is None else point
+        if not focused(hwnd) or win32gui.WindowFromPoint(pos) != hwnd:
+            raise NotInFront('mouse is not over the original foreground test window')
+        x, y = win32gui.ScreenToClient(hwnd, pos)
+        _, _, w, h = win32gui.GetClientRect(hwnd)
+        if not (64 <= x < w - 64 and 64 <= y < h - 64):
+            raise NotInFront('mouse too close to test window edge')
+        if point is None:
+            # Reuse the safety check's coordinates. No additional round trip
+            # or file write in the input interval. Exclude absolute setup.
+            positions.append((time.perf_counter_ns(), x, y))
+        before(hwnd, point, down=down)
+
+    agent.window_info = window_info
+    agent.input._before = checked
+    return positions
+
+
+def _agent(folder, child, pid, hwnd, mouse=0):
     import win32gui
     import win32process
     from ok.child_session.agent import _use_physical_pixels
@@ -242,13 +309,19 @@ def _agent(folder, child, pid, hwnd):
     def focused(target, point=None):
         return (target == hwnd == win32gui.GetForegroundWindow()
                 and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+                and win_api.process_session_id(pid) == child
                 and win32gui.GetClassName(hwnd) == WINDOW_CLASS
                 and win_api.session_state(child) == 'Active')
 
     agent.input.bring_to_front = focused
     require(focused(agent.window.hwnd), 'test target is not in front')
+    positions = _guard_mouse(agent, focused) if mouse else None
     protocol.write_json(folder / 'build.json', installed())
-    agent.serve()  # No sign-in hooks, app cleanup or dialog dismissal.
+    try:
+        agent.serve()  # No sign-in hooks, app cleanup or dialog dismissal.
+    finally:
+        if mouse:
+            protocol.write_json(folder / 'positions.json', positions)
 
 
 def _probe(folder, legacy):

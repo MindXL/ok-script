@@ -57,7 +57,9 @@ def peer(monkeypatch):
         connections.append((local, remote))
         remote.settimeout(2)
         for reply in replies:
-            if isinstance(reply, tuple):
+            if isinstance(reply, bytes):
+                remote.sendall(reply)
+            elif isinstance(reply, tuple):
                 protocol.send_message(remote, *reply)
             else:
                 protocol.send_message(remote, reply)
@@ -103,6 +105,23 @@ def test_invalid_input_ack_is_unknown_without_replay(peer, reply):
         agent.call('send_key', key='a')
     assert connect.call_count == 1
     assert [r['cmd'] for r in requests()] == ['hello', 'send_key']
+
+
+@pytest.mark.parametrize('wire', [
+    b'{"ok":true}',  # EOF before the line terminator, despite syntactically valid JSON.
+    b'{"ok":false,"ok":true}\n',
+    b'{"unknown":true,"unknown":false,"ok":true}\n',
+    b'{"ok":true,"len":9223372036854775808}\n',
+])
+def test_incomplete_or_conflicting_native_ack_closes_input(peer, wire):
+    queue, _, connect = peer
+    requests = queue(dict(HELLO, capabilities=['relative_mouse_v1']), wire, eof=True)
+    agent = client.AgentClient('project')
+    with pytest.raises(protocol.InputOutcomeUnknown):
+        agent.call('move_relative_native', dx=1, dy=-1, no_coalesce=False)
+    assert agent._sock is agent._hello is None
+    assert connect.call_count == 1
+    assert [r['cmd'] for r in requests()] == ['hello', 'move_relative_native']
 
 
 def test_legacy_foreground_false_is_a_valid_ack(peer):

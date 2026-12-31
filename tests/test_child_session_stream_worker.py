@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from ok.child_session import stream_worker
-from ok.child_session.stream import StreamSpec, StreamStopped
+from ok.child_session.stream import StreamError, StreamSpec, StreamStopped
 from ok.child_session.stream_worker import StreamWorker
 
 
@@ -20,6 +20,32 @@ def worker(monkeypatch):
     yield producer, endpoint
     if producer.thread.is_alive():
         assert producer.stop()
+
+
+@pytest.mark.parametrize('reason', ['expired', 'stale or unknown', 'stopping'])
+def test_decision_invalidated_during_final_stop_check(worker, monkeypatch, reason):
+    producer, endpoint = worker
+    producer._state = 'running'
+    producer._stream = endpoint
+    # Isolate the final stop-event poll after the health check has passed.
+    producer._check_health = Mock()
+    endpoint.was_published.return_value = True
+    clock = Mock()
+    clock.perf_counter_ns.return_value = 150
+    monkeypatch.setattr(stream_worker, 'time', clock)
+
+    def poll():
+        if reason == 'expired':
+            clock.perf_counter_ns.return_value = 200
+        elif reason == 'stopping':
+            producer.agent.exit_event.set()
+        else:
+            endpoint.was_published.return_value = False
+
+    endpoint.check_running.side_effect = poll
+    with pytest.raises(StreamError, match=reason):
+        producer.check_input(producer.spec, 1, 100, 200)
+    assert producer._last_input_seq == 0
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows WGC implementation')

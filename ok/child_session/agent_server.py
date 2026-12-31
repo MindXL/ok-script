@@ -1,7 +1,6 @@
 """The agent's work inside the child session. Started by ``agent.py``."""
 
 import ctypes
-import json
 import os
 import secrets
 import socket
@@ -57,6 +56,7 @@ class GameWindow:
         self.title = None
         self.top_hwnd_class = None
         self._hwnd = 0
+        self._matched_target = None
         self._overlays_time = 0
         self._overlay_log = None
         self._log = log or (lambda *args: None)
@@ -68,14 +68,12 @@ class GameWindow:
         self.title = spec.get('title')
         self.top_hwnd_class = protocol.class_patterns_from_json(spec.get('top_hwnd_class'))
         self._hwnd = 0
+        self._matched_target = None
         self.hwnds = None
         self._overlays_time = 0
 
-    def _matches(self, hwnd):
+    def _matches(self, hwnd, pid):
         import win32gui
-        import win32process
-        if not win32gui.IsWindowVisible(hwnd):
-            return False
         if self.hwnd_class and win32gui.GetClassName(hwnd) != self.hwnd_class:
             return False
         if self.title and self.title not in win32gui.GetWindowText(hwnd):
@@ -83,8 +81,7 @@ class GameWindow:
         if self.exe_names:
             import psutil
             try:
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if psutil.Process(pid).name().lower() not in self.exe_names:
+                if not pid or psutil.Process(pid).name().lower() not in self.exe_names:
                     return False
             except Exception:
                 return False
@@ -95,17 +92,35 @@ class GameWindow:
         import win32gui
         if self._hwnd and win32gui.IsWindow(self._hwnd) and win32gui.IsWindowVisible(self._hwnd):
             return self._hwnd
-        best, best_area = 0, 0
+        import win32process
+        best, best_pid, best_area = 0, 0, 0
         found = []
         win32gui.EnumWindows(lambda h, _: found.append(h), None)
         for h in found:
-            if self._matches(h):
+            if not win32gui.IsWindowVisible(h):
+                continue
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(h)
+            except Exception:
+                pid = 0  # Class/title-only legacy lookups can still match.
+            if self._matches(h, pid):
                 left, top, right, bottom = win32gui.GetClientRect(h)
                 area = (right - left) * (bottom - top)
                 if area > best_area:
-                    best, best_area = h, area
+                    best, best_pid, best_area = h, pid, area
+        self._matched_target = best, best_pid
         self._hwnd = best
         return best
+
+    def matches_cached_target(self, hwnd, pid):
+        """A visible HWND can have been reused since the original match."""
+        if self._hwnd != hwnd:
+            return False
+        if self._matched_target == (hwnd, pid):
+            return True
+        # Only a subsequent request may discover a replacement.
+        self._hwnd = 0
+        return False
 
     @property
     def exists(self):
@@ -231,6 +246,7 @@ class Agent:
         if (spec.session_id != self.session or win_api.session_state(self.session) != 'Active'
                 or spec.hwnd != self.window.hwnd
                 or win32process.GetWindowThreadProcessId(spec.hwnd)[1] != spec.pid
+                or not self.window.matches_cached_target(spec.hwnd, spec.pid)
                 or self.window.client_size() != (spec.width, spec.height)
                 or win32gui.GetForegroundWindow() != spec.hwnd):
             raise ValueError('stream target changed or lost focus')
@@ -414,7 +430,8 @@ class Agent:
     def handle(self, cmd, req, *, connection=None):
         if cmd in ('hello', 'ping'):
             return {'ok': True, 'version': AGENT_VERSION, 'session': self.session, 'elevated': self.elevated,
-                    'capabilities': [protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY]}, None
+                    'capabilities': [protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY,
+                                     protocol.RELATIVE_MOUSE_CAPABILITY]}, None
         if cmd == 'stream_input':
             return self._inputs.bound(req, connection), None
         if cmd == 'configure':
@@ -456,11 +473,10 @@ class Agent:
                 return {'error': 'game window not found in the child session'}, None
             from ok.child_session.agent_input import NotInFront
             try:
-                self._inputs.ordinary(hwnd, cmd, req)
+                return self._inputs.ordinary(hwnd, cmd, req), None
             except NotInFront as e:
                 self.log(f'{cmd} not sent: {e}')
                 return {'error': str(e)}, None
-            return {'ok': True}, None
         if cmd == 'sign_out':
             # Reply first: signing out ends this process.
             threading.Timer(0.5, self.sign_out).start()
@@ -498,7 +514,7 @@ class Agent:
                 line = reader.readline()
                 if not line:
                     return
-                req = json.loads(line)
+                req = protocol.parse_message_line(line)
                 cmd = req.pop('cmd', None)
                 if not authed:
                     if cmd != 'hello' or req.get('token') != self.token:
@@ -518,10 +534,13 @@ class Agent:
                     else:
                         reply, payload = self.handle(cmd, req)
                 except Exception as e:
-                    reason = type(e).__name__ if control or cmd == 'stream_input' else repr(e)
+                    # Expected rejections return a reply. An unexpected failure
+                    # here can happen after the driver already accepted input.
+                    unknown = cmd in ('stream_input', protocol.RELATIVE_MOUSE_COMMAND)
+                    reason = type(e).__name__ if control or unknown else repr(e)
                     self.log(f'command {cmd} failed: {reason}')
                     reply, payload = {'error': f'{cmd} failed: {reason}'}, None
-                    if cmd == 'stream_input':
+                    if unknown:
                         reply['unknown'] = True
                 protocol.send_message(conn, reply, payload)
                 if cmd == 'quit' or cmd == 'restart':
