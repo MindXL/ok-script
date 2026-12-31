@@ -1,5 +1,7 @@
 # AI Coding Instructions
 
+For MindXL branch management, upstream merges, versioning and downstream pins, follow the [fork maintenance guide](docs/maintainers/fork.md). Only tag or push when explicitly authorized.
+
 ## Consumer Skills
 
 The skills under `.agents/skills` are shipped to third-party applications using the ok-script library or MCP server. They describe work on the consuming application's tasks, config, assets, environment, and tests; they are not instructions for developing this repository. Read them when doing the corresponding downstream application work:

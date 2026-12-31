@@ -2,6 +2,12 @@
 
 [简体中文](README.md) | **English**
 
+## MindXL fork
+
+This fork of [ok-oldking/ok-script](https://github.com/ok-oldking/ok-script) adds per-task continuous ChildSession capture, input checks tied to a decision frame, and native relative mouse movement.
+
+Choose a published version from [GitHub Releases](https://github.com/MindXL/ok-script/releases). Add `--find-links https://mindxl.github.io/ok-script/wheels/` to your requirements file and pin the full version on a separate line, for example `ok-script[default]==3.0.38+mindxl.1`. The unpinned pip examples below use the upstream package on PyPI.
+
 **Vibe Coding Automation Framework**
 
 Make a wish in Codex, Claude Code, or any coding agent with MCP, and get a deployable automation app.
@@ -36,7 +42,7 @@ Through MCP, the agent captured and read the board, wrote a task with constraint
 
 For a new environment:
 
-> Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md and follow its setup skills. Preserve this project's existing dependency constraints.
+> Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md and follow its setup skills. Preserve this project's existing sources and dependency constraints. For a new project, use the latest stable MindXL release.
 
 The [agent setup guide](docs/agent-setup.md) includes a small instruction for your project's `AGENTS.md` so future setup requests use these instructions. It works before installation or MCP startup.
 

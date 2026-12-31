@@ -8,7 +8,7 @@ consuming application's folder. The library source does not need to be cloned.
 
 For a one-time setup, tell your coding agent:
 
-> Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md and follow the relevant setup skills linked there. Preserve this project's existing dependency constraints.
+> Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md and follow the relevant setup skills linked there. Preserve this project's existing sources and dependency constraints. For a new project, use the latest stable MindXL release.
 
 For future requests such as "install ok-script and set up its environment", add
 the following to the consuming project's `AGENTS.md`, or the instruction file
@@ -18,9 +18,10 @@ your coding agent reads:
 ## ok-script setup
 
 When asked to install, configure, or repair ok-script or its Python environment,
-read https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md
+read https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md
 and follow the relevant setup skills before changing the environment.
-Use this project's virtual environment and preserve its dependency constraints.
+Use this project's virtual environment and preserve its package sources and dependency constraints.
+For a new project using this fork, pin the selected stable MindXL release and its Wheel source.
 After installation, generate .agents/skills/ok-script-develop/SKILL.md in the
 current workspace using the setup-env template, preserving any existing custom skill.
 After installation, offer to create an automation project and ask for missing
@@ -42,13 +43,18 @@ to read the setup instructions or generate this local skill.
    currently requires Windows and Python 3.11 or later; check the selected
    release's package metadata for its requirements.
 2. Read the
-   [setup-env skill](https://github.com/ok-oldking/ok-script/blob/master/.agents/skills/setup-env/SKILL.md)
+   [setup-env skill](https://github.com/MindXL/ok-script/blob/master/.agents/skills/setup-env/SKILL.md)
    before installing or repairing dependencies. It covers environment creation,
    optional dependency profiles, the separate OpenCV choice, and verification.
    If reading remotely, resolve that skill's relative links against its location
    in this repository. Preserve existing pins and use instructions from the
    matching release or local package when available.
-3. Install in the application's environment and record the chosen dependencies
+3. For a new MindXL project, follow the package source instructions in
+   `setup-env`. Unless the user selects a release, choose the latest stable
+   MindXL release. Keep the full `+mindxl.N` suffix and the Wheel index.
+   Do not switch an existing project between the fork and upstream implicitly.
+   If the requested package is unavailable, report the installation blocker.
+   Install in the application's environment and record the chosen dependencies
    in its existing dependency manifest or lockfile. Follow its package manager's
    workflow. Select only the profiles the requested application needs; a desktop
    GUI commonly uses `default,qt`, with exactly one compatible OpenCV variant
@@ -66,7 +72,7 @@ to read the setup instructions or generate this local skill.
    project, ask only for missing details. Skip this offer when repairing an
    existing project or when the user has explicitly declined project creation.
 6. When project creation is requested, read the
-   [setup-project skill](https://github.com/ok-oldking/ok-script/blob/master/.agents/skills/setup-project/SKILL.md).
+   [setup-project skill](https://github.com/MindXL/ok-script/blob/master/.agents/skills/setup-project/SKILL.md).
    Identify the actual executable/window or device/app from the user's answers
    and local inspection. Ask for any required details that remain ambiguous;
    wait for those answers before writing target-dependent config. Create each

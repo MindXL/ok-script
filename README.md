@@ -2,6 +2,12 @@
 
 **简体中文** | [English](README_en.md)
 
+## MindXL Fork
+
+本仓库基于 [ok-oldking/ok-script](https://github.com/ok-oldking/ok-script)，增加按任务启用的 ChildSession 持续截图、决策帧输入保护和原生相对鼠标移动。
+
+使用定制版时，先从 [GitHub Releases](https://github.com/MindXL/ok-script/releases) 选择已发布版本，再按[下游安装说明](docs/maintainers/fork.md#版本与下游安装)配置 Wheel 索引并固定完整版本号。下文未指定版本的 pip 示例使用官方 PyPI 包。
+
 **Vibe Coding 自动化框架**
 
 在 Codex、Claude Code 或任何支持 MCP 的编程代理里许个愿，得到一个可部署的自动化程序。
@@ -36,7 +42,7 @@ ok-script 支持 Windows 应用和游戏、安卓模拟器及 ADB 设备，提�
 
 首次安装环境：
 
-> 在当前项目中安装 ok-script 并配置运行环境。先读取 https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md ，按照其中的安装技能操作，保留项目现有的依赖约束。
+> 在当前项目中安装 ok-script 并配置运行环境。先读取 https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md ，按照其中的安装技能操作，保留项目已有的安装来源和依赖约束。新项目默认使用 MindXL 最新正式版。
 
 [代理安装指南（英文）](docs/agent-setup.md)提供可添加到应用项目 `AGENTS.md` 的简短指令，让后续安装请求也能找到这些技能，无需先安装包或启动 MCP。
 

@@ -36,12 +36,14 @@ choice of capture method.
 
 ## Installed projects
 
-Starting with the 3.0.27b3 beta, the Windows x64 CPython 3.11 through 3.14
-wheels include the capture and vision extension. A normal install selects
-the matching wheel. No compiler or separate native download is needed.
+MindXL ships native capture and vision wheels for Windows x64 CPython
+3.11 through 3.14. Select a published version from
+[GitHub Releases](https://github.com/MindXL/ok-script/releases) and replace
+the example version below. Check that the module loads from `ok/_bin/` in
+the application's environment. No local compiler is needed.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install "ok-script[default]==3.0.27b3"
+.\.venv\Scripts\python.exe -m pip install --find-links https://mindxl.github.io/ok-script/wheels/ "ok-script[default]==3.0.38+mindxl.1"
 .\.venv\Scripts\python.exe -c "from ok import _native; print(_native.native.__file__)"
 ```
 
@@ -58,13 +60,16 @@ $py = ".\.venv\Scripts\python.exe"
 
 ## GitHub Actions builds
 
-The release workflow runs when a `v*` version tag is pushed.
+The [release workflow](../.github/workflows/publish.yml) runs for MindXL
+release tags such as `v3.0.38+mindxl.1` in `MindXL/ok-script`.
 Windows jobs set `OK_SCRIPT_BUILD_NATIVE=1` for `python -m build --wheel`.
 They compile the extension from source into `ok/_bin/` inside each platform
 wheel. Git and source archives exclude locally compiled binaries. Ubuntu
 builds the portable wheel and source archive. Each job installs its wheel
-and checks it outside the checkout's import path. The publish job requires
-all six files and uploads them to the existing `ok-script` project. Run live WGC tests on a Windows desktop with a GPU.
+and checks it outside the checkout's import path. The release job requires
+all six files and attaches them to the GitHub Release. GitHub Pages indexes
+the five wheels per version for pip. See the [release guide](../docs/maintainers/release.md).
+Run live WGC tests on a Windows desktop with a GPU.
 
 ## Capture selection
 
