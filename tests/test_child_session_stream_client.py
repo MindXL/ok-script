@@ -7,6 +7,7 @@ import pytest
 
 from ok.child_session import client, protocol
 from ok.child_session.stream import FrameStream, StreamError, StreamSpec, StreamStopped
+from ok.util.handler import ExitEvent
 
 HELLO = dict(session=2, ok=True, capabilities=['frame_stream_v1'])
 WINDOW = dict(session=2, exists=True, foreground=True, pid=42, hwnd=17, width=3, height=1)
@@ -122,6 +123,57 @@ def test_first_frame_timeout_revokes_before_stopping(peer):
     assert requests()[-1]['cmd'] == 'stream_stop'
 
 
+def test_cancel_before_connect_skips_stream_start(peer):
+    _, _, connect = peer
+    cancelled = ExitEvent()
+    cancelled.set()
+    with pytest.raises(StreamStopped, match='cancelled'):
+        client.AgentClient('project').start_stream(cancelled=cancelled)
+    connect.assert_not_called()
+    FrameStream.create.assert_not_called()
+
+
+@pytest.mark.parametrize('arrives', [False, True])
+def test_cancel_first_wait_stops_even_if_first_frame_arrives(peer, arrives):
+    queue, frames, _ = peer
+    requests = queue(HELLO, WINDOW, STARTED, STOPPED)
+    cancelled = ExitEvent()
+    invalidated = Mock()
+
+    def wait(*args, timeout):
+        assert timeout == 60
+        cancelled.set()
+        frames.stop.assert_called_once()
+        if not arrives:
+            raise StreamStopped()
+        return object()
+
+    frames.wait_next.side_effect = wait
+    with pytest.raises(StreamStopped, match='cancelled'):
+        client.AgentClient('project').start_stream(
+            first_frame_timeout=60, cancelled=cancelled, on_invalidated=invalidated)
+    invalidated.assert_called_once_with()
+    assert not cancelled.to_stops
+    frames.close.assert_called_once()
+    assert [r['cmd'] for r in requests()] == ['hello', 'window_info', 'stream_start', 'stream_stop']
+
+
+def test_local_check_does_not_consume_or_query_and_close_only_notifies_once(peer):
+    queue, frames, _ = peer
+    requests = queue(HELLO, WINDOW, STARTED, STOPPED)
+    invalidated = Mock()
+    with client.AgentClient('project').start_stream(on_invalidated=invalidated) as stream:
+        stream.check_running()
+        frames.check_running.assert_called_once()
+        invalidated.assert_not_called()
+    stream.close()
+    with pytest.raises(StreamStopped):
+        stream.check_running()
+    invalidated.assert_called_once_with()
+    frames.wait_next.assert_called_once()
+    assert [r['cmd'] for r in requests()] == ['hello', 'window_info', 'stream_start', 'stream_stop']
+
+
 @pytest.mark.parametrize('reply', [[], [dict(error='busy')]])
 def test_start_failure_releases_slot_without_replaying(peer, reply):
     queue, frames, connect = peer
@@ -139,13 +191,31 @@ def test_heartbeat_revokes_on_disconnect_or_failure(peer, monkeypatch, last):
     requests = queue(HELLO, WINDOW, STARTED, *last, eof=True)
     monkeypatch.setattr(client, 'HEARTBEAT_INTERVAL', 0.01)
     revoked = threading.Event()
-    frames.close.side_effect = revoked.set
-    with client.AgentClient('project').start_stream() as stream:
+    invalidated = Mock(side_effect=revoked.set)
+    with client.AgentClient('project').start_stream(on_invalidated=invalidated) as stream:
         assert revoked.wait(2)
+        frames.close.assert_called_once()
         with pytest.raises(StreamStopped):
             stream.status()
+    invalidated.assert_called_once_with()
     assert connect.call_count == 1
     assert [r['cmd'] for r in requests()] == ['hello', 'window_info', 'stream_start', 'stream_status']
+
+
+def test_failed_heartbeat_during_probe_preserves_agent_error(peer, monkeypatch):
+    queue, frames, _ = peer
+    requests = queue(HELLO, WINDOW, STARTED, dict(ok=True, state='failed', error_type='CaptureUnavailable'))
+    monkeypatch.setattr(client, 'HEARTBEAT_INTERVAL', .01)
+    cancelled = ExitEvent()
+
+    def wait(*args, **kwargs):
+        assert cancelled.wait(2)
+        raise StreamStopped()
+
+    frames.wait_next.side_effect = wait
+    with pytest.raises(StreamStopped, match='CaptureUnavailable'):
+        client.AgentClient('project').start_stream(cancelled=cancelled, on_invalidated=cancelled.set)
+    assert requests()[-1]['cmd'] == 'stream_status'
 
 
 @pytest.mark.parametrize('immediate', [True, False])

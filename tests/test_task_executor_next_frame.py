@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
+from ok.core.events import communicate
 from ok.device.capture_methods.base import BaseCaptureMethod
 from ok.task.TaskExecutor import TaskExecutor
 from ok.task.exceptions import CaptureBusyException
@@ -77,6 +78,26 @@ class TestNextFrameCaptureBusy(unittest.TestCase):
         self.assertIsNone(frame)
         self.assertGreater(min(waits), 0)
         self.assertLessEqual(max(waits), .03)
+
+
+class TestResumeCallback(unittest.TestCase):
+    def test_synchronous_resume_subscriber_can_reset_scene(self):
+        executor = TaskExecutor.__new__(TaskExecutor)
+        executor.lock = threading.Lock()
+        executor.thread = threading.current_thread()
+        executor.paused = True
+        executor.pause_start = executor.pause_end_time = 0
+        executor.scene = Mock()
+
+        def on_resume(paused):
+            self.assertFalse(paused)
+            # Fail immediately instead of hanging if reset_scene would deadlock.
+            self.assertFalse(executor.lock.locked())
+            executor.reset_scene(check_enabled=False)
+
+        with communicate.executor_paused.subscribed(on_resume):
+            executor.start()
+        executor.scene.reset.assert_called_once()
 
 
 class TestResolutionFromFrame(unittest.TestCase):

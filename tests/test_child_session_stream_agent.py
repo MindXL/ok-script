@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 
 from ok.child_session import protocol, stream_worker
-from ok.child_session.agent_server import Agent
 from ok.child_session.client import AgentClient
 from ok.child_session.stream import FrameStream, StreamSpec, StreamStopped
 from test_child_session_stream_win32 import require_global_mapping
@@ -23,6 +22,7 @@ IMAGE = np.full((11, 17, 3), 71, np.uint8)
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     from ok.child_session import agent_input
+    from ok.child_session.agent_server import Agent
     from ok.device.capture_methods import windows_graphics
 
     monkeypatch.setattr(agent_input, 'Input', Mock())

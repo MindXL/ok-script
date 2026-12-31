@@ -1,0 +1,191 @@
+"""MCP task -> executor -> child capture -> real control sockets and Global Win32 slot."""
+
+import queue
+import sys
+import threading
+import time
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
+from ok.device.interaction_methods.child_session import ChildSessionInteraction
+from ok.util.handler import ExitEvent
+from test_child_session_stream_agent import IMAGE, server
+from test_child_session_stream_win32 import require_global_mapping
+from test_mcp_runner import development, wait_run, write_task
+
+pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows Agent and shared memory')
+
+
+@pytest.fixture
+def child_task(server, development):
+    agent, client, _, _ = server
+    dev = development
+    dev.executor.exit_event = ExitEvent()
+    manager = dev.executor.device_manager
+    manager.hwnd_window = ChildSessionWindow(client, dev.executor.exit_event)
+    manager.capture_method = ChildSessionCaptureMethod(client, manager.hwnd_window, dev.executor.exit_event)
+    manager.interaction = ChildSessionInteraction(manager.capture_method, manager.hwnd_window)
+    frames = queue.Queue()
+    dev.app.publish = lambda value: frames.put(np.full_like(IMAGE, value))
+
+    def capture(timeout, *, cancelled):
+        while not cancelled():
+            try:
+                return frames.get(timeout=.01)
+            except queue.Empty:
+                pass
+
+    agent.probe.get_frame_for_probe.side_effect = capture
+    yield dev, agent
+    manager.capture_method.close()
+
+
+def test_stream_observation_and_return_to_on_demand(child_task):
+    require_global_mapping()
+    dev, agent = child_task
+    dev.app.publish(1)  # The first packet belongs to the startup probe.
+    run = dev.runner.run_code("""
+with self.capture_stream() as stream:
+    self._app.publish(2)
+    packet = stream.wait_next(timeout=2)
+    assert packet.seq == 2 and packet.image is self.frame
+    self._app.publish(3)
+    assert (self.next_frame() == 3).all()
+    self._app.started.set()
+    assert self._app.release.wait(3)
+    assert stream.wait_next(timeout=.01) is None
+    self._app.publish(4)
+    assert stream.wait_next(timeout=2).seq == 4
+assert self.executor.get_frame_snapshot() is None
+""")
+    try:
+        assert dev.app.started.wait(2), dev.runner.get_run_status(run['run_id'])
+        observation = dev.runner.screenshot()
+        assert observation['cached']
+        with Image.open(observation['path']) as image:
+            assert (np.asarray(image) == 3).all()
+        agent.legacy.do_get_frame_wait.assert_not_called()
+    finally:
+        dev.app.release.set()
+    result = wait_run(dev.runner, run['run_id'])
+    assert result['state'] == 'succeeded', result
+    agent.probe.close.assert_called_once()
+    assert not dev.runner.screenshot()['cached']
+    agent.legacy.do_get_frame_wait.assert_called_once()
+
+
+def test_old_agent_allows_explicit_on_demand_capture_after_start_failure(child_task, monkeypatch):
+    dev, agent = child_task
+    handle = agent.handle
+
+    def legacy(cmd, request):
+        reply, payload = handle(cmd, request)
+        if cmd == 'hello':
+            reply.pop('capabilities')
+        return reply, payload
+
+    monkeypatch.setattr(agent, 'handle', legacy)
+    run = dev.runner.run_code("""
+from ok.child_session.protocol import AgentError
+assert self.next_frame() is not None
+try:
+    with self.capture_stream():
+        raise AssertionError('unexpected stream')
+except AgentError as error:
+    assert 'does not support' in str(error)
+assert self.executor.get_frame_snapshot() is None
+assert self.next_frame() is not None
+""")
+    result = wait_run(dev.runner, run['run_id'])
+    assert result['state'] == 'succeeded', result
+    agent.open_capture.assert_not_called()
+    assert agent.legacy.do_get_frame_wait.call_count == 2
+
+
+def test_stopped_generation_cannot_supply_cached_screenshots_between_heartbeats(child_task, monkeypatch):
+    require_global_mapping()
+    dev, agent = child_task
+    monkeypatch.setattr('ok.child_session.client.HEARTBEAT_INTERVAL', 60)
+    dev.app.publish(1)
+    run = dev.runner.run_code("""
+from ok.child_session.stream import StreamStopped
+with self.capture_stream() as stream:
+    self._app.publish(2)
+    assert stream.wait_next(timeout=2).seq == 2
+    self._app.started.set()
+    assert self._app.release.wait(3)
+    try:
+        self.frame
+    except StreamStopped:
+        pass
+    else:
+        raise AssertionError('revoked stream returned a frame')
+""")
+    try:
+        assert dev.app.started.wait(2), dev.runner.get_run_status(run['run_id'])
+        assert dev.executor.get_frame_snapshot() is not None
+        assert agent._worker.stop()
+        with pytest.raises(RuntimeError, match='No target frame'):
+            dev.runner.screenshot()
+        assert dev.executor.nullable_frame() is None
+    finally:
+        dev.app.release.set()
+    result = wait_run(dev.runner, run['run_id'])
+    assert result['state'] == 'succeeded', result
+    agent.legacy.do_get_frame_wait.assert_not_called()
+
+
+@pytest.mark.parametrize('opening', [True, False])
+def test_cancel_during_start_or_next_frame(child_task, monkeypatch, opening):
+    require_global_mapping()
+    from ok.child_session.stream_win32 import Win32Transport
+
+    dev, agent = child_task
+    waiting = threading.Event()
+    wait = Win32Transport.wait
+
+    def observe_wait(transport, timeout):
+        if opening or dev.app.started.is_set():
+            assert timeout > 1  # Prove that cancellation wakes a long wait.
+            waiting.set()
+        return wait(transport, timeout)
+
+    monkeypatch.setattr(Win32Transport, 'wait', observe_wait)
+    if not opening:
+        dev.app.publish(1)
+    run = dev.runner.run_code("""
+with self.capture_stream(first_frame_timeout=10) as stream:
+    self._app.started.set()
+    stream.wait_next(timeout=10)
+""")
+    assert waiting.wait(2), dev.runner.get_run_status(run['run_id'])
+    start = time.monotonic()
+    dev.runner.stop_task(run['run_id'])
+    result = wait_run(dev.runner, run['run_id'])
+    assert time.monotonic() - start < 1
+    assert result['state'] == 'cancelled', result
+    assert not agent._worker.thread.is_alive()
+    assert dev.executor.get_frame_snapshot() is None
+    assert dev.executor.exclusive_owner is None
+
+
+def test_leaked_stream_is_revoked_before_failed_task_cleanup(child_task):
+    require_global_mapping()
+    dev, agent = child_task
+    dev.app.publish(1)
+    path = write_task(dev.root, """self.context = self.capture_stream()
+        stream = self.context.__enter__()
+        self._app.publish(2)
+        assert stream.wait_next(timeout=2).seq == 2
+        raise RuntimeError('after packet')""")
+    with path.open('a', encoding='utf-8') as output:
+        output.write("        assert self.executor.get_frame_snapshot() is None\n"
+                     "        assert self.executor.nullable_frame() is None\n")
+    result = wait_run(dev.runner, dev.runner.run_task(str(path))['run_id'])
+    assert result['state'] == 'failed' and 'after packet' in result['error'], result
+    assert dev.app.events[-1] == 'cleanup'
+    assert not agent._worker.thread.is_alive()
+    assert not dev.runner.screenshot()['cached']

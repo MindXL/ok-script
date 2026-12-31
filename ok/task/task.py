@@ -11,6 +11,7 @@ from ok.core.notifications import alert_error
 from ok.feature.Box import find_boxes_by_name, find_boxes_within_boundary, Box, find_box_by_name, relative_box, \
     sort_boxes, find_highest_confidence_box
 from ok.feature.FeatureSet import adjust_coordinates, resize_image, scale_box, join_list_elements
+from ok.task.capture_stream import TaskCaptureStream
 from ok.task.exceptions import HotkeyConfigException
 from ok.util.color import calculate_color_percentage
 from ok.util.config import Config
@@ -539,6 +540,15 @@ class ExecutorOperation:
         self.click_box(box=target, raise_if_not_found=raise_if_not_found)
         return target
 
+    def capture_stream(self, *, first_frame_timeout=3.0) -> TaskCaptureStream:
+        """Run with continuous ChildSession capture until the context exits.
+
+        Use `with self.capture_stream() as stream:` inside the running task.
+        `stream.wait_next(timeout=...)` returns a FramePacket or None on timeout.
+        It shares the cursor and current image with next_frame() and frame.
+        """
+        return TaskCaptureStream(self, first_frame_timeout)
+
     def next_frame(self):
         """
         Gets next frame.
@@ -547,6 +557,9 @@ class ExecutorOperation:
 
         :return: Frame. 帧。
         """
+        stream = getattr(self.executor, '_capture_stream', None)
+        if isinstance(stream, TaskCaptureStream):
+            return stream.read_frame(self)
         return self.executor.next_frame()
 
     def adb_ui_dump(self):
@@ -554,6 +567,9 @@ class ExecutorOperation:
 
     @property
     def frame(self):
+        stream = getattr(self.executor, '_capture_stream', None)
+        if isinstance(stream, TaskCaptureStream):
+            return stream.read_frame(self, cached=True)
         return self.executor.frame
 
     @staticmethod
@@ -611,7 +627,7 @@ class FindFeature(ExecutorOperation):
                      canny_higher=0, frame_processor=None, template=None, match_method=cv2.TM_CCOEFF_NORMED,
                      screenshot=False,
                      mask_function=None, frame=None, limit=0, target_height=0) -> List[Box]:
-        image = frame if frame is not None else self.executor.frame
+        image = frame if frame is not None else self.frame
         if image is None:
             return []
         if box and isinstance(box, str):
@@ -800,7 +816,7 @@ class OCR(FindFeature):
             from ok.task.TaskExecutor import NEXT_FRAME_BUSY_WAIT
             frame = method.get_frame(busy_wait=NEXT_FRAME_BUSY_WAIT)
         elif frame is None:
-            frame = self.executor.frame
+            frame = self.frame
         if frame is None:
             return None
         h, w = frame.shape[:2]
@@ -986,7 +1002,7 @@ class OCR(FindFeature):
         if not boxes:
             return []
         self.executor.check_enabled()
-        image = frame if frame is not None else self.executor.frame
+        image = frame if frame is not None else self.frame
         if image is None:
             return [None] * len(boxes)
         regions, crops = [], []
@@ -1263,7 +1279,6 @@ class BaseTask(OCR):
             self.executor.pause()
         else:
             self.executor.pause(self)
-            self._paused = True
             communicate.task.emit(self)
         if self.executor.is_executor_thread():
             self.sleep(1)
@@ -1396,6 +1411,8 @@ class BaseTask(OCR):
 
     def disable(self):
         self._enabled = False
+        self._paused = False
+        self.executor._cancel_capture_stream(task=self)
         self.executor.remove_onetime_task(self)
         self.executor._wake_executor()
         communicate.task.emit(self)

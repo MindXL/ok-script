@@ -1,6 +1,6 @@
 # ChildSession 按任务启用共享内存持续截图
 
-基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1、S2 已实现帧契约、传输、Agent 写线程和控制协议。任务接口、输入保护和跨会话性能验收仍在计划中。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
+基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1～S3 已实现帧传输、Agent 写线程、控制协议和任务上下文。决策帧绑定、输入保护及跨会话性能验收仍在计划中。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
 
 ## 1. 选型与范围
 
@@ -18,17 +18,19 @@
 
 |现有位置|改动边界|
 |---|---|
-|[task.py](../../ok/task/task.py) 的 `ExecutorOperation`、[TaskExecutor.py](../../ok/task/TaskExecutor.py)|增加任务上下文和带元数据的等待入口。普通 `next_frame()` 仍返回图像。共用尺寸、场景、快照与模糊遮罩的更新逻辑。|
+|[task.py](../../ok/task/task.py) 的 `ExecutorOperation`、[capture_stream.py](../../ok/task/capture_stream.py)、[TaskExecutor.py](../../ok/task/TaskExecutor.py)|提供任务上下文和带元数据的等待入口。普通 `next_frame()` 仍返回图像。共用尺寸、场景、快照与模糊遮罩的更新逻辑。|
 |[DeviceManager.py](../../ok/device/DeviceManager.py)、[child_session.py](../../ok/device/capture_methods/child_session.py)|维持原 capture、window、interaction、client 的对象关联。流附着在当前 `ChildSessionCaptureMethod` 上，切换设备、替换截图对象和 `close()` 都撤销流。|
 |[client.py](../../ok/child_session/client.py)、[protocol.py](../../ok/child_session/protocol.py)|在现有握手中协商能力，新增有界的流控制请求。逐帧等待走本地事件，不占用输入连接的 `_lock`。|
 |[agent_server.py](../../ok/child_session/agent_server.py)|按连接管理流所有权，统一仲裁 `Agent.frame()` 与持续采集。复用 `GameWindow`、覆盖窗口刷新、裁剪和现有 WGC 实现。|
 |[windows_graphics.py](../../ok/device/capture_methods/windows_graphics.py)|优先复用已有请求、取消与关闭能力，先测并发再决定是否需要改动。|
-|[stream.py](../../ok/child_session/stream.py)、[stream_win32.py](../../ok/child_session/stream_win32.py)、拟新增 `stream_worker.py`|分别负责帧与状态契约、Windows 映射和同步对象、Agent 写线程。原生 API 延迟导入，协议与状态机可用假时钟和内存替身单测。|
+|[stream.py](../../ok/child_session/stream.py)、[stream_win32.py](../../ok/child_session/stream_win32.py)、[stream_worker.py](../../ok/child_session/stream_worker.py)|分别负责帧与状态契约、Windows 映射和同步对象、Agent 写线程。原生 API 延迟导入，协议与状态机可用假时钟和内存替身单测。|
 
-### 任务调用示意
+### 在任务中使用持续截图
+
+在一次性任务、触发任务或 [MCP 任务](../../ok/core/mcp_runner.py) 的 `run()` 中按需进入上下文。进入时建立新一代流，默认等待首帧最多 3 秒，可用 `first_frame_timeout` 指定。首帧用于启动验证，第一次调用 `wait_next()` 会等更新的帧。
 
 ```python
-with self.capture_stream() as stream:
+with self.capture_stream(first_frame_timeout=3.0) as stream:
     packet = stream.wait_next(timeout=0.15)
     if packet is not None:
         observe(packet.image, packet.seq, packet.capture_ns)
@@ -38,7 +40,19 @@ with self.capture_stream() as stream:
 - `wait_next(after_seq=None, min_capture_ns=None, timeout=...)` 只返回当前代中比调用者游标更新的帧。可在复制前过滤过早的帧。可预期的单次等待超时返回 `None`，不发布快照、不推进已交付游标。失效、取消、目标改变与超时分开处理。等待使用单调截止时间，能被停止唤醒。
 - 同一任务内 `next_frame()` 与 `wait_next()` 共用消费游标及成功发布逻辑，依旧支持只要图像的旧调用。保留 `self.frame` 的当前帧缓存语义。调试截图和其他读者不推进任务游标。若带元数据的读取不可用，显式报告给任务，由任务选择退出上下文后走 `next_frame()`，不伪造采集时间。
 - 在任务真正执行时申请，在上下文退出或执行器清理任务时释放。`BaseTask.enable()` 会在入队前调用 `ensure_capture()`，因此不能在选设备或排队时就占用写端。流必须绑定实际执行的任务实例和本次运行，不能被下一次运行或其他线程继承。
-- `TaskExecutor.next_frame()` 当前在失败时可能休眠 1 秒。流内的正常等帧走独立的可取消等待，不把“尚未到下一帧”转成这条重试路径，不改全局重试间隔。流启动、结束及失效时清除绑定旧目标的 `_frame`、`_last_frame`、时间与快照，防止调度器复用旧画面。
+- `TaskExecutor.next_frame()` 按需截图失败时可能休眠 1 秒。流内等帧使用可取消的本地等待。流启动、结束及失效时清除绑定旧目标的 `_frame`、`_last_frame`、时间与快照，防止调度器复用旧画面。
+
+|调用结果|任务如何处理|
+|---|---|
+|`FramePacket`|读取 `packet.image`、`packet.seq` 和时间字段。此时 `self.frame` 返回同一张图，`self.next_frame()` 消费下一张新图。|
+|`None`|本次没有满足条件的新帧。可以继续等待，超时本身不改变当前帧或快照。|
+|`StreamBusy`|已有所有者，不能嵌套申请或在其他线程消费同一上下文。|
+|`StreamPaused`|暂停打断等帧。退出旧上下文并在恢复后重新申请。未捕获时，一次性任务停止，触发任务保留启用状态。|
+|`StreamStopped`|目标切换或本代已失效。离开旧上下文，恢复时重新确认目标、申请流并识别画面。|
+|`AgentError` 或其他 `StreamError`|检查开流或传输错误。仅在确认原目标和采集状态安全时，才在上下文外显式改用按需截图。|
+|`TaskDisabledException`、`FinishedException`|任务取消或程序退出，交还执行器处理。|
+
+流异常见 [stream.py](../../ok/child_session/stream.py)。[StreamPaused](../../ok/task/capture_stream.py) 继承 `StreamStopped`。`AgentError` 见 [protocol.py](../../ok/child_session/protocol.py)。S3 沿用原输入接口，尚未校验输入所依据的决策帧。
 
 ## 3. 数据与控制协议
 
@@ -67,7 +81,7 @@ with self.capture_stream() as stream:
 
 ### 建立与回收
 
-S2 可直接使用 `with client.start_stream(first_frame_timeout=3.0) as stream:`。启动会消耗首张验证帧，`stream.latest()` 可读取当前快照，`stream.wait_next(timeout=0.15)` 等待更新。显式开流遇到旧 Agent 会抛出 `AgentError`，原连接仍可调用 `client.frame()`。控制连接每 2.5 秒查询状态，单次套接字超时为 3 秒，Agent 在连接空闲 10 秒后回收。停止等待写线程最多 1 秒，若仍处于 `stopping`，在其退出前拒绝新流与按需采集。任务上下文在 S3 接入。
+底层客户端可直接使用 `with client.start_stream(first_frame_timeout=3.0) as stream:`。启动会消耗首张验证帧，`stream.latest()` 可读取当前快照，`stream.wait_next(timeout=0.15)` 等待更新。显式开流遇到旧 Agent 会抛出 `AgentError`，原连接仍可调用 `client.frame()`。控制连接每 2.5 秒查询状态，单次套接字超时为 3 秒，Agent 在连接空闲 10 秒后回收。停止等待写线程最多 1 秒，若仍处于 `stopping`，在其退出前拒绝新流与按需采集。
 
 1. 主端复查当前 Agent、会话、前台、目标 PID、HWND 和客户区。为现有 `hello` 响应增加可选能力 `frame_stream_v1`。旧 Agent 缺少能力就保持原生路径。旧客户端仍可使用 `frame`。
 2. 主会话在 Windows 全局命名空间（`Global\`）中为本代独占创建随机命名的纯内存映射、互斥锁、新帧事件与停止事件，供子会话访问。纯内存映射由系统分页文件支持（pagefile-backed mapping），应用无需创建磁盘文件。限定当前用户访问，拒绝重名。Agent 只能打开既有对象，校验初始化头部与本次绑定，不能在打开失败时另建同名对象。创建权限不足时不自动提权，返回明确原因。参见 [Windows 内核对象命名空间](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)。
@@ -104,7 +118,9 @@ S2 可直接使用 `with client.start_stream(first_frame_timeout=3.0) as stream:
 |S4 故障和输入保护|隔离测试 Agent 中注入故障，核验输入与回退|写端抛错、卡住、持锁失败、主端退出、断连、重连及目标替换时，无旧帧驱动动作、无重复提交或遗留对象。|
 |S5 打包与验收|Windows x64 原生 wheel、独立动态测试窗口、最小示例任务|从安装包运行下述对照，验证默认按需、显式开流、关闭后恢复按需和新旧端兼容。|
 
-每阶段独立提交与回归。S1 使用[合成帧测试](../../tests/test_child_session_stream.py)、[Win32 进程测试](../../tests/test_child_session_stream_win32.py)和[跨会话实测](../../tests/test_child_session_stream_cross_session.py)。Win32 对象统一使用 `Global\`。普通权限不足时验证明确报错，依赖创建权限的测试显示跳过。以管理员权限运行时，创建失败会导致测试失败。生产路径不自动降级或提权。后续接入时扩展 [test_child_session.py](../../tests/test_child_session.py)、[test_device_manager.py](../../tests/test_device_manager.py) 和 [test_task_executor_next_frame.py](../../tests/test_task_executor_next_frame.py)。
+每阶段独立提交与回归。S1 使用[合成帧测试](../../tests/test_child_session_stream.py)、[Win32 进程测试](../../tests/test_child_session_stream_win32.py)和[跨会话实测](../../tests/test_child_session_stream_cross_session.py)。生产路径的 Win32 对象统一使用 `Global\`。普通权限不足时验证明确报错，依赖创建权限的测试显示跳过。以管理员权限运行时，创建失败会导致测试失败。生产路径不自动降级或提权。
+
+S3 的[调度测试](../../tests/test_child_session_stream_task.py)使用真实帧游标和内存替身，[MCP 联测](../../tests/test_child_session_stream_mcp.py)使用 `Global\` 映射和真实套接字。设备与兼容性用例见 [test_child_session.py](../../tests/test_child_session.py)、[test_device_manager.py](../../tests/test_device_manager.py) 和 [test_task_executor_next_frame.py](../../tests/test_task_executor_next_frame.py)。
 
 ### S1 跨会话实测
 

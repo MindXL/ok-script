@@ -9,6 +9,7 @@ import numpy as np
 from ok.child_session import protocol
 from ok.child_session.protocol import AgentError
 from ok.child_session.stream import FrameStream, StreamError, StreamSpec, StreamStopped
+from ok.util.handler import ExitEvent
 from ok.util.logger import Logger
 
 logger = Logger.get_logger(__name__)
@@ -116,9 +117,13 @@ class AgentClient:
             return None
         return np.frombuffer(payload, np.uint8).reshape(reply['h'], reply['w'], 3)
 
-    def start_stream(self, first_frame_timeout=3.0):
-        """Open a fresh authenticated control connection, independent of input."""
-        return StreamClient(self.project_dir, first_frame_timeout)
+    def start_stream(self, first_frame_timeout=3.0, *, on_invalidated=None, cancelled: ExitEvent | None = None):
+        """Open an independent control connection. Cancellation covers startup.
+
+        The owner closes the returned stream to interrupt subsequent waits.
+        on_invalidated runs once, possibly on the heartbeat thread.
+        """
+        return StreamClient(self.project_dir, first_frame_timeout, on_invalidated=on_invalidated, cancelled=cancelled)
 
     def wait_until_reachable(self, timeout: float, exit_event=None, cancelled=None) -> bool:
         deadline = time.monotonic() + timeout
@@ -134,20 +139,29 @@ class AgentClient:
 class StreamClient:
     """One connection and generation. Never retry commands on a new socket."""
 
-    def __init__(self, project_dir, first_frame_timeout):
+    def __init__(self, project_dir, first_frame_timeout, *, on_invalidated=None, cancelled=None):
         self._control = AgentClient(project_dir)
         self._closed = threading.Event()
+        self._callback_lock = threading.Lock()
+        self._on_invalidated = on_invalidated
         self._frames = None
         self._accepted = False
         self.last_status = None
         self._heartbeat = threading.Thread(target=self._monitor, name='ChildStreamHeartbeat', daemon=True)
         try:
-            self._start(first_frame_timeout)
+            self._start(first_frame_timeout, cancelled)
         except BaseException:
             self.close()
             raise
 
-    def _start(self, timeout):
+    def _start(self, timeout, cancelled):
+        def check_cancelled():
+            if cancelled is not None and cancelled.is_set():
+                raise StreamStopped('stream startup cancelled')
+
+        if not 0 <= timeout <= threading.TIMEOUT_MAX:
+            raise ValueError('invalid first frame timeout')
+        check_cancelled()
         try:
             self._control._connect(timeout=STREAM_CALL_TIMEOUT)
         except (OSError, ValueError) as e:
@@ -155,6 +169,7 @@ class StreamClient:
         hello = self._control._hello
         if protocol.STREAM_CAPABILITY not in (hello.get('capabilities') or ()):
             raise AgentError('child-session agent does not support frame streaming')
+        check_cancelled()
         window = self._call('window_info')
         if (not window.get('exists') or not window.get('foreground')
                 or window.get('session') != hello.get('session')):
@@ -164,16 +179,27 @@ class StreamClient:
                                    window.get('width'), window.get('height'))
         except ValueError as e:
             raise AgentError('invalid stream target') from e
+        check_cancelled()
         self._frames = FrameStream.create(self.spec)
+        check_cancelled()
         reply = self._call('stream_start', **protocol.stream_request(self.spec))
         self._accepted = True
         if reply.get('state') not in ('starting', 'running'):
             raise AgentError(f"agent failed to start the stream: {reply.get('error_type') or reply.get('state')}")
         self._heartbeat.start()
         # Consume the probe. The task's first wait must still get a fresh frame.
+        # Before start_stream returns the owner can't close this client yet.
+        # Bind the stop event directly so cancellation interrupts either wait
+        # (slot mutex or new frame), without polling or shortening the timeout.
+        if cancelled is not None:
+            cancelled.bind_stop(self._frames)
         try:
             first = self.wait_next(timeout=timeout)
         except StreamStopped as exc:
+            # A failed heartbeat also notifies the task, which sets the same
+            # cancellation event. Preserve the agent's startup error in that case.
+            if not self._closed.is_set():
+                check_cancelled()
             # A native startup failure can signal stop before the next heartbeat.
             try:
                 self.status()
@@ -183,6 +209,10 @@ class StreamClient:
             if reason:
                 raise StreamStopped(f'stream startup failed: {reason}') from exc
             raise
+        finally:
+            if cancelled is not None:
+                cancelled.unbind_stop(self._frames)
+        check_cancelled()
         if first is None:
             raise StreamError('timed out waiting for the first frame')
 
@@ -208,6 +238,13 @@ class StreamClient:
                 return
 
     def status(self):
+        try:
+            return self._query_status()
+        finally:
+            if self._closed.is_set():
+                self._notify_invalidated()
+
+    def _query_status(self):
         with self._control._lock:
             if self._closed.is_set():
                 raise StreamStopped('stream closed')
@@ -219,6 +256,23 @@ class StreamClient:
             if reply.get('state') not in ('starting', 'running'):
                 self._revoke()
             return reply
+
+    def _notify_invalidated(self):
+        # A heartbeat failure and an explicit close may race. Never call the
+        # owner with a socket or transport lock held.
+        with self._callback_lock:
+            callback, self._on_invalidated = self._on_invalidated, None
+        if callback is not None:
+            try:
+                callback()
+            except Exception as error:
+                logger.error(f'stream invalidation callback failed: {type(error).__name__}')
+
+    def check_running(self):
+        """Check the local stop event without a control round trip."""
+        if self._closed.is_set():
+            raise StreamStopped('stream closed')
+        self._frames.check_running()
 
     def latest(self):
         return self._frames.latest()
@@ -241,6 +295,7 @@ class StreamClient:
             if self._frames is not None:
                 self._frames.stop()
         finally:
+            self._notify_invalidated()
             with self._control._lock:
                 try:
                     if self._accepted and self._control._sock is not None:

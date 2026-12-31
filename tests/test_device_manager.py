@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from ok.device.DeviceManager import DeviceManager, resolve_emulator_window_exe
 from ok.util.config import Config
+from ok.util.handler import ExitEvent
 
 
 class TestCloseCapturedWindow(unittest.TestCase):
@@ -163,6 +164,73 @@ class TestPreferredDevice(unittest.TestCase):
 
     def show_window(self, hwnd):
         self.find_hwnd.return_value = ('Game', hwnd, r'C:\Game\game.exe', 0, 0, 1920, 1080, [])
+
+    def make_child_manager(self):
+        manager = DeviceManager({'windows': {'exe': 'game.exe', 'capture_method': ['WGC'],
+                                             'interaction': ['PostMessage']},
+                                 'child_session': {'resolution': (1920, 1080)}}, exit_event=ExitEvent())
+        manager._child_session_client = Mock()
+        manager._child_session_client.call.return_value = {'exists': True}
+        manager.device_dict = {'pc': {'device': 'windows', 'imei': 'pc'},
+                               'phone': {'device': 'adb', 'imei': 'phone'}}
+        manager.set_preferred_device('pc')
+        manager.set_capture('ChildSession')
+        manager.do_start(notify=False)
+        manager._child_session_client.start_stream.assert_not_called()
+        return manager
+
+    def test_refresh_keeps_stream_but_replacing_agent_rebuilds_the_pair(self):
+        manager = self.make_child_manager()
+        capture, interaction, window = manager.capture_method, manager.interaction, manager.hwnd_window
+        invalidated = Mock()
+        stream = capture.start_stream(cancelled=ExitEvent(), on_invalidated=invalidated)
+        self.show_window(101)  # Only the host's PC list key changes.
+        manager.do_refresh()
+        self.assertEqual('pc_101', manager.config['preferred'])
+        manager.do_start(notify=False)
+        manager.capture_method = capture
+        self.assertIs(capture, manager.capture_method)
+        self.assertIs(interaction, manager.interaction)
+        self.assertIs(window, manager.hwnd_window)
+        self.assertTrue(capture.is_stream_pair(interaction))
+        stream.close.assert_not_called()
+        invalidated.assert_not_called()
+
+        replacement = manager._child_session_client = Mock()
+        replacement.call.return_value = {'exists': True}
+        manager.do_start(notify=False)
+        stream.close.assert_called_once_with()
+        invalidated.assert_called_once_with()
+        self.assertIsNot(capture, manager.capture_method)
+        self.assertIs(manager.hwnd_window, manager.capture_method.hwnd_window)
+        self.assertIs(replacement, manager.interaction.client)
+        self.assertTrue(manager.capture_method.is_stream_pair(manager.interaction))
+        replacement.start_stream.assert_not_called()
+
+    def test_switch_or_close_revokes_stream_before_queued_start_runs(self):
+        for action in ('device', 'method', 'replacement', 'clear', 'close'):
+            with self.subTest(action=action):
+                manager = self.make_child_manager()
+                capture = manager.capture_method
+                invalidated = Mock()
+                stream = capture.start_stream(cancelled=ExitEvent(), on_invalidated=invalidated)
+                if action == 'device':
+                    manager.set_preferred_device('phone')
+                elif action == 'method':
+                    manager.set_capture('WGC')
+                elif action == 'replacement':
+                    manager.capture_method = Mock()
+                elif action == 'clear':
+                    manager.clear_devices()
+                else:
+                    manager.close()
+                stream.close.assert_called_once_with()
+                invalidated.assert_called_once_with()
+                self.assertFalse(capture.is_stream_pair(manager.interaction))
+                manager.close()
+                stream.close.assert_called_once_with()
+                invalidated.assert_called_once_with()
+                capture.client.close.assert_not_called()
 
     def test_no_preference_defaults_to_pc_even_if_browser_was_found_first(self):
         manager = self.make_manager()

@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from ok.device.capture import HwndWindow, BrowserCaptureMethod, update_capture_method, NemuIpcCaptureMethod, ADBCaptureMethod
+from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
 from ok.device.interaction import (PostMessageInteraction, GenshinInteraction, ForegroundPostMessageInteraction,
                                    PynputInteraction, PyDirectInteraction, BrowserInteraction, ADBInteraction)
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
@@ -197,6 +198,36 @@ class DeviceManager:
                 and getattr(self.capture_method, 'hwnd_window', None) is window):
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
 
+    @property
+    def capture_method(self):
+        return self._capture_method
+
+    @capture_method.setter
+    def capture_method(self, capture):
+        # Replacements can also come directly from a caller, outside do_start().
+        previous = getattr(self, '_capture_method', None)
+        self._capture_method = capture
+        if previous is not capture and isinstance(previous, ChildSessionCaptureMethod):
+            self._close_capture(previous)
+
+    @capture_method.deleter
+    def capture_method(self):
+        self.capture_method = None
+        del self._capture_method
+
+    @staticmethod
+    def _close_capture(capture):
+        try:
+            capture.close()
+        except Exception as e:
+            logger.error(f'capture method close failed: {e}')
+
+    def _close_child_capture(self):
+        # Do not wait for a queued do_start() to cancel an active or opening stream.
+        capture = getattr(self, 'capture_method', None)
+        if isinstance(capture, ChildSessionCaptureMethod):
+            self._close_capture(capture)
+
     def close(self):
         """Stop capture resources before Qt/Python teardown begins."""
         hwnd_window = self.hwnd_window
@@ -205,11 +236,8 @@ class DeviceManager:
 
         capture_method = self.capture_method
         self.capture_method = None
-        if capture_method is not None:
-            try:
-                capture_method.close()
-            except Exception as e:
-                logger.error(f'capture method close failed: {e}')
+        if capture_method is not None and not isinstance(capture_method, ChildSessionCaptureMethod):
+            self._close_capture(capture_method)
         self.end_child_session()
 
     def mark_child_session_started(self):
@@ -382,9 +410,7 @@ class DeviceManager:
     def _report_child_session_window(self, pc_device):
         """With the ChildSession capture the game window lives in the child session, not on
         this desktop; report its state there."""
-        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod
-        if self._active_capture() != CHILD_SESSION or not isinstance(self.capture_method,
-                                                                     ChildSessionCaptureMethod):
+        if self._active_capture() != CHILD_SESSION or not isinstance(self.capture_method, ChildSessionCaptureMethod):
             return
         window = self.capture_method.hwnd_window
         pc_device['connected'] = window.exists
@@ -570,6 +596,7 @@ class DeviceManager:
 
     def set_preferred_device(self, imei=None, index=-1):
         logger.debug(f"set_preferred_device {imei} {index}")
+        refreshing = imei is None and index == -1
         if index != -1:
             imei = self.get_devices()[index]['imei']
         elif imei is None:
@@ -593,6 +620,10 @@ class DeviceManager:
         if self.config.get("preferred") != imei:
             logger.info(f'preferred device did change {imei}')
             self.config["preferred"] = imei
+            # A host HWND appearing or disappearing changes the PC list key
+            # during refresh, even if the child window and client are unchanged.
+            if not refreshing or not self.uses_child_session():
+                self._close_child_capture()
             if preferred.get('device') == 'windows' and preferred.get('real_hwnd'):
                 self.select_hwnd(preferred.get('exe'), preferred.get('real_hwnd'))
             self.start()
@@ -767,6 +798,8 @@ class DeviceManager:
         if self.config.get("capture") != capture:
             previous = self.config.get("capture")
             self.config['capture'] = capture
+            if previous == CHILD_SESSION:
+                self._close_child_capture()
             # The child-session capture and input both go through the agent, so they pair up.
             if capture == CHILD_SESSION and self.config.get('interaction') != CHILD_SESSION:
                 self._interaction_before_child_session = self.config.get('interaction')
@@ -881,7 +914,6 @@ class DeviceManager:
 
     def get_local_overlay_source(self):
         """Return the local Win32 capture window for overlay attachment, or None."""
-        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod
         if isinstance(self.capture_method, (BrowserCaptureMethod, ChildSessionCaptureMethod)):
             return None
         hwnd_window = self.hwnd_window
@@ -893,14 +925,21 @@ class DeviceManager:
         if preferred is None:
             if self.device_dict:
                 self.set_preferred_device()
+            else:
+                self._leave_child_session()
             if notify:
                 communicate.adb_devices.emit(True)
             return
 
-        # Give the PC window tracker back first; the ChildSession capture swaps it out again.
-        self._leave_child_session()
+        # Background refreshes of the same pair must not detach a running stream.
+        child_session = self.uses_child_session()
+        if not child_session:
+            self._leave_child_session()
 
-        if preferred['device'] == 'windows':
+        if child_session:
+            self._use_child_session_capture()
+            preferred['connected'] = self.capture_method.connected()
+        elif preferred['device'] == 'windows':
             title = self.windows_capture_config.get('title')
             exe = self.windows_capture_config.get('exe')
             if not exe and not title and preferred.get('real_hwnd'):
@@ -975,23 +1014,25 @@ class DeviceManager:
     def _use_child_session_capture(self):
         """The ChildSession capture: frames and window state come from the agent in the
         child session, and tasks see its window instead of the host's (empty) one."""
-        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
         client = self.child_session_client()
-        if not isinstance(self.capture_method, ChildSessionCaptureMethod):
-            if self.capture_method is not None:
-                self.capture_method.close()
-            window = ChildSessionWindow(client, self.exit_event)
-            self.capture_method = ChildSessionCaptureMethod(client, window, self.exit_event)
-        if self.hwnd_window is not self.capture_method.hwnd_window:
-            if self.hwnd_window is not None and not isinstance(self.hwnd_window, ChildSessionWindow):
-                self._pc_hwnd_window = self.hwnd_window
-            self.hwnd_window = self.capture_method.hwnd_window
-        if self.interaction:
-            self.interaction.capture = self.capture_method
+        capture = self.capture_method
+        if isinstance(capture, ChildSessionCaptureMethod):
+            if (capture.client is client and capture.hwnd_window is self.hwnd_window
+                    and capture.is_stream_pair(self.interaction)):
+                return
+        elif capture is not None:
+            capture.close()
+        if self.hwnd_window is not None and not isinstance(self.hwnd_window, ChildSessionWindow):
+            self._pc_hwnd_window = self.hwnd_window
+        window = ChildSessionWindow(client, self.exit_event)
+        self.capture_method = ChildSessionCaptureMethod(client, window, self.exit_event)
+        self.hwnd_window = window
+        self.interaction = ChildSessionInteraction(self.capture_method, window, client)
 
     def _leave_child_session(self):
         """Give the host window tracker back when the ChildSession capture is not in use."""
-        from ok.device.capture_methods.child_session import ChildSessionWindow
+        if isinstance(self.capture_method, ChildSessionCaptureMethod):
+            self.capture_method = None
         if isinstance(self.hwnd_window, ChildSessionWindow):
             self.hwnd_window = self._pc_hwnd_window
             self._pc_hwnd_window = None
@@ -1037,6 +1078,7 @@ class DeviceManager:
 
     def clear_devices(self):
         logger.info('clear_devices')
+        self._close_child_capture()
         self.device_dict.clear()
         self.config['preferred'] = ''
         self.config['selected_hwnd'] = 0
