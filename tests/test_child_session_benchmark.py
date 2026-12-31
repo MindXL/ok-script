@@ -90,12 +90,22 @@ def test_long_run_bins_by_elapsed_time_and_closes_one_generation(bench, monkeypa
 
 
 def test_cycle_probe_compares_idle_batches_without_input(bench, monkeypatch, tmp_path):
+    from benchmarks import child_session_handles
+    monkeypatch.setattr(child_session_handles, 'census', lambda _: {'Event': 2})
+    connections = MagicMock()
+    monkeypatch.setattr(bench, 'AgentClient', connections)
     events = []
     measured = []
     client = MagicMock()
     target = dict(pid=23, inputs=0)
-    monkeypatch.setattr(bench, 'clock', lambda: 0)
-    monkeypatch.setattr(bench.time, 'sleep', lambda _: None)
+    now = 0
+
+    def advance(seconds):
+        nonlocal now
+        now += round(seconds * 1e9)
+
+    monkeypatch.setattr(bench, 'clock', lambda: now)
+    monkeypatch.setattr(bench.time, 'sleep', advance)
     monkeypatch.setattr(bench.lab, 'configure', lambda *a, **kw: target)
     monkeypatch.setattr(bench.psutil, 'Process', MagicMock())
     monkeypatch.setattr(bench, 'log', lambda event, **data: events.append((event, data)))
@@ -107,7 +117,70 @@ def test_cycle_probe_compares_idle_batches_without_input(bench, monkeypatch, tmp
     bench.endurance(tmp_path, None, client, dict(pid=17), cycles_only=True)
     assert len(measured) == 155
     assert [d['number'] for k, d in events if k == 'cycle'] == list(range(1, 156))
-    assert [d['batch'] for k, d in events if k == 'idle'] == [i for i in range(6) for _ in range(5)] + [5]
+    for batch in range(6):
+        samples = [d['seconds'] for k, d in events if k == 'idle' and d['batch'] == batch]
+        assert samples == [0, 1, 5, 15, 30] + (list(range(35, 181, 5)) if batch == 5 else [])
+    assert [d['delay'] for k, d in events if k == 'connections'] == [0, 5]
+    assert all(d['agent_types'] == {'Event': 2} for k, d in events if k in ('idle', 'connections'))
+    assert connections.call_count == connections.return_value.close.call_count == 30
     client.call.assert_not_called()
     client.stream_input.assert_not_called()
     client.frame.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform != 'win32' or sys.maxsize < 2**32, reason='Windows x64 handle diagnostics')
+def test_handle_snapshot_identifies_and_releases_an_event():
+    import os
+    import win32event
+    from benchmarks.child_session_handles import handle_table
+
+    event = win32event.CreateEvent(None, True, False, None)
+    value = int(event)
+    try:
+        assert handle_table(os.getpid())[value][0] == 'Event'
+    finally:
+        event.Close()
+    assert handle_table(os.getpid()).get(value, (None,))[0] != 'Event'
+
+
+def test_item_probe_runs_in_child_without_agent(bench, monkeypatch, tmp_path):
+    lab = MagicMock()
+    lab.installed.return_value = dict(version='test', admin=False)
+    lab.Viewer.return_value.child = 2
+    lab.target_window.return_value.__enter__.return_value = dict(pid=7, hwnd=8)
+    lab.configure.return_value = dict(pid=7, hwnd=8)
+    lab.result.return_value = dict(session=2, version='test')
+    monkeypatch.setattr(bench, 'lab', lab)
+    log = MagicMock()
+    monkeypatch.setattr(bench, 'log', log)
+    bench.run(tmp_path, 'item', None)
+    assert lab.scheduled.call_args.args[2:4] == (2, False)
+    assert lab.scheduled.call_args.args[-3:] == (2, 7, 8)
+    lab.agent_client.assert_not_called()
+    lab.Viewer.return_value.disconnect.assert_called_once()
+    log.assert_any_call('item', session=2, version='test')
+
+
+@pytest.mark.parametrize('hwnd, status, releases', [(None, 0, [1]), (9, 0, [2, 1]), (9, -1, [1])])
+def test_item_probe_releases_each_acquired_reference(bench, monkeypatch, hwnd, status, releases):
+    from benchmarks import child_session_probe as probe
+
+    def factory(_name, _iid, output):
+        output._obj.value = 1
+
+    def create(_factory, window, _iid, output):
+        assert window == 9
+        if not status:
+            output._obj.value = 2
+        return status
+
+    released = []
+    api = SimpleNamespace(RoGetActivationFactory=factory)
+    monkeypatch.setattr(probe, '_method', lambda *_: create)
+    monkeypatch.setattr(probe, '_release', lambda obj: released.append(obj.value))
+    if status:
+        with pytest.raises(OSError, match='CreateForWindow'):
+            probe._once(api, None, hwnd)
+    else:
+        probe._once(api, None, hwnd)
+    assert released == releases

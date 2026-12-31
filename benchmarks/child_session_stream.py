@@ -360,6 +360,14 @@ def cycles(client, target, processes, first=1, count=30):
         log('cycle', number=number, ms=(clock() - start) / 1e6, processes=resources(processes))
 
 
+def idle_sample(processes, event, **fields):
+    if __package__:
+        from .child_session_handles import census
+    else:
+        from child_session_handles import census
+    log(event, **fields, processes=resources(processes), agent_types=census(processes['agent'].pid))
+
+
 def endurance(folder, viewer, client, agent, *, cycles_only=False):
     target = (lab.configure(folder, width=1920, height=1080, fps=60) if cycles_only
               else resize_and_freeze(folder, client))
@@ -372,12 +380,26 @@ def endurance(folder, viewer, client, agent, *, cycles_only=False):
             cycles(client, target, processes, first, count)
             first += count
             start = clock()
-            delays = (0, 1, 5, 15, 30, 60) if batch == 5 else (0, 1, 5, 15, 30)
+            delays = (0, 1, 5, 15, 30)
+            if batch == 5:
+                delays += tuple(range(35, 181, 5))
             for delay in delays:
                 time.sleep(max(0, delay - (clock() - start) / 1e9))
-                log('idle', batch=batch, seconds=(clock() - start) / 1e9, processes=resources(processes))
+                idle_sample(processes, 'idle', batch=batch, seconds=(clock() - start) / 1e9)
             check_target(client, target)
+        # Each fresh connection exercises the server's per-client thread
+        # and socket teardown without opening a capture or a frame mapping.
+        for _ in range(30):
+            probe = AgentClient(client.project_dir)
+            try:
+                check_target(probe, target)
+            finally:
+                probe.close()
+        idle_sample(processes, 'connections', count=30, delay=0)
+        time.sleep(5)
+        idle_sample(processes, 'connections', count=30, delay=5)
         require(decode(client.frame())[1] == target['inputs'], 'on-demand failed after cycles')
+        log('cycles_complete', count=first - 1)
         return
     long_run(client, target, processes)
     cycles(client, target, processes)
@@ -397,7 +419,16 @@ def run(folder, mode, old_python):
             if compare:
                 compatibility(folder, viewer, target, old_python)
             levels = [False, True] if build['admin'] else [False]
-            if not compare:
+            if mode == 'item':
+                levels = []
+                target = lab.configure(folder, width=1920, height=1080, fps=60)
+                with lab.scheduled(folder, sys.executable, viewer.child, False, lab.HERE / 'child_session_probe.py',
+                                   folder, viewer.child, target['pid'], target['hwnd']):
+                    probe = lab.result(folder, 'item', folder / 'item.json', 480)
+                    require(probe['session'] == viewer.child and probe['version'] == build['version'],
+                            'wrong probe session or build')
+                    log('item', **probe)
+            elif not compare:
                 levels = [True]
             for elevated in levels:
                 project = folder / ('high' if elevated else 'medium')
@@ -427,10 +458,10 @@ def run(folder, mode, old_python):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory', required=True, type=Path)
-    parser.add_argument('--mode', choices=['matrix', 'endurance', 'cycles', 'all'], required=True)
+    parser.add_argument('--mode', choices=['matrix', 'endurance', 'cycles', 'item', 'all'], required=True)
     parser.add_argument('--old-python', type=Path)
     args = parser.parse_args()
-    if args.mode != 'matrix' and not win_api.is_elevated():
+    if args.mode not in ('matrix', 'item') and not win_api.is_elevated():
         parser.error('full acceptance needs an elevated host')
     if args.mode in ('matrix', 'all') and not (args.old_python and args.old_python.is_file()):
         parser.error('supply --old-python for the 3.0.37 checks')
