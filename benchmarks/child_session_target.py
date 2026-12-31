@@ -7,6 +7,8 @@ Wait for target.json to echo that id before issuing a higher id. Omitted fields
 retain their values. Use {"id": 2, "dynamic": false} to freeze, then press F8
 to change the response counter and redraw once. Stop with {"id": 3, "stop": true}.
 The controller can import decode() without importing Win32 or the framework.
+Pass --mouse to log foreground WM_INPUT and WM_MOUSEMOVE to mouse.jsonl.
+Each target.json mouse.count identifies the flushed prefix of that journal.
 """
 
 import argparse
@@ -19,6 +21,7 @@ import time
 import traceback
 import uuid
 import zlib
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -114,7 +117,8 @@ def _publish(directory, status):
             time.sleep(.002)
 
 
-def _run(directory, window):
+def _run(directory, window, mouse_output=None):
+    window.mouse = _MouseLog(window, mouse_output) if mouse_output is not None else None
     settings = _Settings()
     draws = inputs = 0
     next_draw = next_command = next_status = 0
@@ -156,8 +160,10 @@ def _run(directory, window):
             elif window.repaint:
                 window.present(pixels)
         if changed or now >= next_status:
-            _publish(directory, dict(**asdict(settings), pid=os.getpid(), hwnd=window.hwnd,
-                                     sampled_ns=time.perf_counter_ns(),
+            status = asdict(settings)
+            if window.mouse:
+                status['mouse'] = window.mouse.status(window)
+            _publish(directory, dict(**status, pid=os.getpid(), hwnd=window.hwnd, sampled_ns=time.perf_counter_ns(),
                                      foreground=window.foreground(), inputs=inputs, draws=draws))
             next_status = now + .15
         if settings.stop:
@@ -237,7 +243,86 @@ class _SwapChain:
             self._release(obj)
 
 
+class _RawDevice(ctypes.Structure):
+    _fields_ = [('page', ctypes.c_uint16), ('usage', ctypes.c_uint16),
+                ('flags', ctypes.c_uint32), ('hwnd', ctypes.c_void_p)]
+
+
+class _RawHeader(ctypes.Structure):
+    _fields_ = [('kind', ctypes.c_uint32), ('size', ctypes.c_uint32),
+                ('device', ctypes.c_void_p), ('param', ctypes.c_size_t)]
+
+
+class _RawMouse(ctypes.Structure):
+    # RAWINPUTHEADER followed by the RAWMOUSE member of the RAWINPUT union.
+    _fields_ = [('header', _RawHeader), ('flags', ctypes.c_uint16), ('buttons', ctypes.c_uint32),
+                ('raw_buttons', ctypes.c_uint32), ('x', ctypes.c_int32), ('y', ctypes.c_int32),
+                ('extra', ctypes.c_uint32)]
+
+
+_WM_INPUT = 0x00ff  # Missing from some versions of win32con.
+
+
+class _MouseLog:
+    def __init__(self, window, output):
+        self.output = output
+        self.count = self.focus_lost = 0
+        self.failure = None
+        self.register = window.user.RegisterRawInputDevices
+        self.register.argtypes = [ctypes.POINTER(_RawDevice), ctypes.c_uint, ctypes.c_uint]
+        self.register.restype = ctypes.c_int
+        self.read = window.user.GetRawInputData
+        self.read.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p,
+                              ctypes.POINTER(ctypes.c_uint), ctypes.c_uint]
+        self.read.restype = ctypes.c_uint
+        # Generic Desktop / Mouse, foreground only. Keep legacy messages enabled.
+        device = _RawDevice(1, 2, 0, window.hwnd)
+        ctypes.set_last_error(0)
+        self.registered = bool(self.register(ctypes.byref(device), 1, ctypes.sizeof(device)))
+        self.error = 0 if self.registered else ctypes.get_last_error()
+
+    def close(self):
+        if self.registered:
+            remove = _RawDevice(1, 2, 1, None)  # RIDEV_REMOVE
+            if not self.register(ctypes.byref(remove), 1, ctypes.sizeof(remove)):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+    def _raw(self, handle):
+        packet = _RawMouse()
+        size = ctypes.c_uint(ctypes.sizeof(packet))
+        copied = self.read(handle, 0x10000003, ctypes.byref(packet),  # RID_INPUT
+                           ctypes.byref(size), ctypes.sizeof(_RawHeader))
+        if copied == 0xffffffff:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if copied != ctypes.sizeof(packet) or packet.header.size != copied or packet.header.kind != 0:
+            raise ValueError('invalid RAWINPUT mouse packet')
+        return dict(kind='raw', x=packet.x, y=packet.y, flags=packet.flags, relative=not (packet.flags & 1))
+
+    def record(self, window, message, key, param):
+        ns = time.perf_counter_ns()
+        if self.failure or not window.foreground():
+            return
+        if message == _WM_INPUT:
+            if not self.registered or key & 0xff:  # Only RIM_INPUT.
+                return
+            data = self._raw(param)
+        else:
+            data = dict(kind='move', x=ctypes.c_int16(param).value, y=ctypes.c_int16(param >> 16).value)
+        self.output.write(json.dumps(dict(seq=self.count + 1, ns=ns, **data)) + '\n')
+        self.count += 1
+
+    def status(self, window):
+        self.output.flush()
+        if self.failure:
+            raise self.failure
+        cursor = window.gui.ScreenToClient(window.hwnd, window.gui.GetCursorPos()) if window.foreground() else None
+        return dict(registered=self.registered, error=self.error, count=self.count,
+                    cursor=cursor, focus_lost=self.focus_lost)
+
+
 class _Window:
+    mouse = None
+
     def __init__(self):
         import win32api
         import win32con as con
@@ -275,6 +360,16 @@ class _Window:
             if not flags & (1 << 30) and self.gui.GetForegroundWindow() == hwnd:
                 self.inputs += 1
             return 0
+        elif self.mouse:
+            if message == self.con.WM_KILLFOCUS:
+                self.mouse.focus_lost += 1
+            elif message in (_WM_INPUT, self.con.WM_MOUSEMOVE):
+                try:
+                    self.mouse.record(self, message, key, flags)
+                except Exception as exc:
+                    # PyWin32 swallows callback exceptions. Report on the main
+                    # loop and always let DefWindowProc clean up WM_INPUT.
+                    self.mouse.failure = exc
         return self.gui.DefWindowProc(hwnd, message, key, flags)
 
     def foreground(self):
@@ -301,16 +396,23 @@ class _Window:
         return not self.gui.PumpWaitingMessages()
 
     def close(self):
-        if self.surface:
-            self.surface.close()
-        if self.gui.IsWindow(self.hwnd):
-            self.gui.DestroyWindow(self.hwnd)
+        try:
+            if self.mouse:
+                mouse, self.mouse = self.mouse, None
+                mouse.close()
+        finally:
+            if self.surface:
+                self.surface.close()
+            if self.gui.IsWindow(self.hwnd):
+                self.gui.DestroyWindow(self.hwnd)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory', required=True, type=Path)
-    directory = parser.parse_args().directory
+    parser.add_argument('--mouse', action='store_true')
+    args = parser.parse_args()
+    directory = args.directory
     if not directory.is_absolute():
         parser.error('--directory must be absolute')
     directory.mkdir(parents=True, exist_ok=True)
@@ -319,7 +421,8 @@ def main():
         timer = ctypes.WinDLL('winmm')
         fine_timer = timer.timeBeginPeriod(1) == 0
         try:
-            _run(directory, window)
+            with (directory / 'mouse.jsonl').open('x', encoding='utf-8') if args.mouse else nullcontext() as output:
+                _run(directory, window, output)
         finally:
             if fine_timer:
                 timer.timeEndPeriod(1)

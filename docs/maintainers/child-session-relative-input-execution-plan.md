@@ -49,6 +49,41 @@ R1 已完成离线验收。主代理固定[参数契约](../../ok/child_session/
 - 原生移动专项 `tests/test_child_session_relative_mouse*.py` 通过 261 项，其中协议故障与绑定时序合计 31 项。管理员权限下运行 `tests/test_child_session*.py`，通过 615 项。仅跳过需显式启用的跨会话实测。
 - 未向桌面或真实子会话发送输入，安装包与窗口接收验证留给 R3。
 
+### R3.1～R3.3
+
+2026-12-31，Windows 11 x64、CPython 3.12.10。用仓库虚拟环境按 [S5 构建方法](child-session-stream-s5.md)创建独立构建环境和两套运行环境。分别用 `git archive` 导出两端源码，以表中版本设置 `OK_SCRIPT_BUILD_VERSION`。新端安装 `default,qt`，旧端安装 `default`，均使用 `opencv-python-headless==5.1.0.95` 和 pytest。两个原生 wheel 均通过 `twine check`、包内模块自检和 `pip check`。用 `-I` 核对各自 `site-packages` 中的协议、交互、任务和原生模块路径及文件内容。
+
+版本后缀和哈希保留实测包的原始值。复测时用表中对应的源码提交和原版本号构建，供脚本核对。
+
+| 实测版本 | 当前对应提交 | 实测 wheel SHA-256 |
+|---|---|---|
+| `3.0.37+r3.a4bad30` | R2 `0761e75` | `0f2ee3c63ac50697494d4d8d611731464c0a6f624865aa78ee4b7b249e49c9fa` |
+| `3.0.37+r3.f3d50b7` | 持续截图 `6ffa215` | `3f0e5133858c27f6dcace21e8a19305b318f6b895aac3239e09d93ce1d36da4a` |
+
+**回归结果。** 普通权限下，新旧安装包分别通过 329、82 项，受全局映射权限限制分别跳过 64、33 项。经 Windows UAC 提权后，新包的流、绑定输入和原生移动专项通过 393 项，旧包的流与绑定输入专项通过 115 项。仓库 `tests/test_child_session*.py` 通过 679 项，跳过 1 项需显式启用的跨会话测试。普通权限下全库通过 1,896 项，跳过 70 项。以下窗口数据只来自表中两包的独立跨会话验收。
+
+**窗口实测。** 管理员主端在会话 1 创建 `Global\` 共享对象，普通权限 Agent 和独立测试窗口位于同用户会话 2。窗口为 1920×1080，目标绘制频率 60 Hz。每组依次请求 `(7,0)`、`(-7,0)`、`(0,5)`、`(0,-5)`、`(7,-5)`、`(-7,5)`。主端逐次核对前台窗口、身份及窗口采样时钟，收到回执后等待 75 ms 再取样。[窗口](../../benchmarks/child_session_target.py)独立记录消息。每次只统计从调用开始到后续采样的观测区间。
+
+| 主端 / Agent | 普通 / 绑定成功回执 | 窗口收到同向 `WM_MOUSEMOVE` | 相对 `WM_INPUT` | WGC 绘制编号（首次、普通结束、起流、恢复、再次按需） |
+|---|---:|---:|---:|---|
+| 新 / 旧 | 6 / 6 | 12 | 0 | 46、132、147、237、241 |
+| 旧 / 新 | 6 / 6 | 12 | 0 | 370、449、464、549、553 |
+| 新 / 新 | 18 / 18 | 36 | 24 | 568、796、811、1045、1049 |
+
+旧 Agent 支持持续截图和绑定输入，缺少 `relative_mouse_v1`。新主端两种原生入口均在发送前拒绝，动作请求数为零。三组配对的旧移动共 36 次。新端配对另有 MOVE 和 MOVE 加 NOCOALESCE 各 12 次，24 条相对消息的有符号分量逐条吻合，两种标志分别为 0 和 8。30 次绑定输入使用不同的决策帧。窗口注册成功，全程未失焦。另有 22 条区间外的鼠标移动消息，单列排除。
+
+三次停流均验证共享对象释放和按需取帧恢复。新旧 Agent 和窗口均已退出，临时任务已清理，会话 2 恢复断开。此处只验证测试窗口接收，性能比较留给 R4，游戏响应由下游验收。
+
+**复测和回放。** 在空闲且已断开的同用户子会话上运行。[主程序](../../benchmarks/child_session_relative_input.py)使用上表两套解释器，`$new` 和 `$old` 分别指向其 `Scripts\python.exe`。在管理员 PowerShell 中从仓库根目录运行，每次指定新目录。[回放工具](../../benchmarks/child_session_mouse.py)只需标准库，核对序号、时钟、最终计数和每组统计。
+
+```powershell
+$run = Join-Path $env:TEMP "r3-$(New-Guid)"
+& $new -I benchmarks/child_session_relative_input.py --directory $run --old-python $old
+& .\.venv\Scripts\python.exe -I benchmarks/child_session_mouse.py $run
+```
+
+本次回放目录为 `E:\temp\ok-r3-a4bad30\acceptance`。`events.jsonl` 的 SHA-256 为 `bb2c69cd7f64a4525ce000019389d903ae64c68eeb0aba9e78752c154e6d42e4`，`mouse.jsonl` 为 `28f2e1753b1c7b57d931ef43b47b66459f0c88f6a4af4c34931a686f445a862d`。配套 `target.json` 记录退出时的窗口状态。10 组回放与在线统计一致。
+
 ## 阶段与模型分配
 
 各步均推荐 GPT-6.3 Astra。子代理数按步骤计算，峰值为 1 名主代理加 2 名子代理。编号表示依赖和交付范围，具体并发顺序见下节。
