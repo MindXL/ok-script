@@ -2,6 +2,12 @@
 
 **简体中文** | [English](README_en.md)
 
+## MindXL Fork
+
+本仓库基于 [ok-oldking/ok-script](https://github.com/ok-oldking/ok-script)，增加按任务启用的 ChildSession 持续截图、决策帧输入保护和原生相对鼠标移动。
+
+使用定制版时，先从 [GitHub Releases](https://github.com/MindXL/ok-script/releases) 选择已发布版本，再按[下游安装说明](docs/maintainers/fork.md#版本与下游安装)配置 Wheel 索引并固定完整版本号。下文未指定版本的 pip 示例使用官方 PyPI 包。
+
 **Vibe Coding 自动化框架**
 
 在 Codex、Claude Code 或任何支持 MCP 的编程代理里许个愿，得到一个可部署的自动化程序。

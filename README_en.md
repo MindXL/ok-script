@@ -2,6 +2,12 @@
 
 [简体中文](README.md) | **English**
 
+## MindXL fork
+
+This fork of [ok-oldking/ok-script](https://github.com/ok-oldking/ok-script) adds per-task continuous ChildSession capture, input checks tied to a decision frame, and native relative mouse movement.
+
+Choose a published version from [GitHub Releases](https://github.com/MindXL/ok-script/releases). Add `--find-links https://mindxl.github.io/ok-script/wheels/` to your requirements file and pin the full version on a separate line, for example `ok-script[default]==3.0.38+mindxl.1`. The unpinned pip examples below use the upstream package on PyPI.
+
 **Vibe Coding Automation Framework**
 
 Make a wish in Codex, Claude Code, or any coding agent with MCP, and get a deployable automation app.
