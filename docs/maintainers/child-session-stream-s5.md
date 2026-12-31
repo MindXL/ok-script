@@ -17,7 +17,7 @@ Windows 11 专业版 26300 x64，Core Ultra 9 285K，24 个逻辑处理器，CPy
 
 ## 复测
 
-在仓库根目录用 PowerShell 执行。下列命令使用新的临时目录。用仓库 venv 创建构建环境和两套运行环境，再用 `-I` 防止工作区源码遮蔽安装包。复测包的版本后缀取自上面的 S4 提交，表中的哈希仅标识当时实测的文件。
+在仓库根目录用 PowerShell 执行。下列命令使用新的临时目录。用仓库 venv 创建构建环境和两套运行环境，再用 `-I` 防止工作区源码遮蔽安装包。复现历史数据时，两包均使用归档源码中的自检脚本。当前的[发布检查](../../.github/scripts/check_wheel.py)还会拒绝旧包中自动收录的顶层示例和诊断脚本。复测包的版本后缀取自上面的 S4 提交，表中的哈希仅标识当时实测的文件。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -39,9 +39,9 @@ $env:OK_SCRIPT_BUILD_NATIVE = '1'
 & $build -m twine check @((Get-ChildItem "$dir\wheels\*.whl").FullName)
 & $new -m pip install "$dir\wheels\ok_script-3.0.37+s5.4c1ee92-cp312-cp312-win_amd64.whl[default,qt]" opencv-python-headless==5.1.0.95
 & $old -m pip install "$dir\wheels\ok_script-3.0.37-cp312-cp312-win_amd64.whl[default]" opencv-python-headless==5.1.0.95
-& $new -I .github\scripts\check_wheel.py
+& $new -I "$dir\src\.github\scripts\check_wheel.py"
 $env:OK_SCRIPT_BUILD_VERSION = '3.0.37'
-& $old -I .github\scripts\check_wheel.py
+& $old -I "$dir\src\.github\scripts\check_wheel.py"
 & $new -m pip check
 & $old -m pip check
 Remove-Item Env:OK_SCRIPT_BUILD_NATIVE,Env:OK_SCRIPT_BUILD_VERSION
