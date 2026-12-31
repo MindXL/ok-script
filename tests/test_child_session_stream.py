@@ -143,6 +143,22 @@ def test_resume_reads_last_publication_and_snapshots_outlive_close(stream):
     np.testing.assert_array_equal(copy.image, pattern(12))
 
 
+def test_recent_publications_bind_the_exact_sequence_and_capture_time(stream):
+    host, agent, _ = stream
+    image = pattern(1)
+    agent.publish(image, 10)
+    assert agent.was_published(1, 10)
+    assert not agent.was_published(1, 11)
+    assert not agent.was_published(2, 10)
+    assert not host.was_published(1, 10)
+    for _ in range(1024):
+        agent.publish(image, 20)
+    assert not agent.was_published(1, 10)
+    assert not agent.was_published(1, 20)
+    assert agent.was_published(2, 20)
+    assert agent.was_published(1025, 20)
+
+
 def test_filters_and_debug_snapshots_do_not_consume(stream):
     host, agent, _ = stream
     assert host.latest() is None

@@ -329,7 +329,7 @@ class TaskExecutor:
         if stream is not None:
             stream.finish()
 
-    def _publish_frame(self, frame, *, epoch=None, stream=None):
+    def _publish_frame(self, frame, *, epoch=None, stream=None, check_recovery=None):
         height, width = frame.shape[:2]
         if height <= 0 or width <= 0:
             logger.warning(f"captured wrong size frame: {width}x{height}")
@@ -344,6 +344,10 @@ class TaskExecutor:
                     raise StreamStopped('capture stream invalidated during publication')
             elif self._capture_stream is not None or epoch != self._frame_epoch:
                 return None
+            if check_recovery is not None:
+                # The old scope has detached, so changing devices during
+                # the snapshot copy no longer invalidates the epoch.
+                check_recovery()
             self._frame = self._last_frame = frame
             self._last_frame_time = captured_at
             self._frame_snapshot = snapshot

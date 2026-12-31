@@ -546,6 +546,8 @@ class ExecutorOperation:
         Use `with self.capture_stream() as stream:` inside the running task.
         `stream.wait_next(timeout=...)` returns a FramePacket or None on timeout.
         It shares the cursor and current image with next_frame() and frame.
+        Use `stream.input_for(packet, max_age=...)` for guarded input in
+        client pixels. The age limit in seconds starts at capture.
         """
         return TaskCaptureStream(self, first_frame_timeout)
 

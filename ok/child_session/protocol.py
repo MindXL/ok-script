@@ -20,11 +20,19 @@ import tempfile
 PROTOCOL_VERSION = 1
 HOST = '127.0.0.1'
 STREAM_CAPABILITY = 'frame_stream_v1'
+STREAM_INPUT_CAPABILITY = 'frame_stream_input_v1'
 STREAM_IDLE_TIMEOUT = 10
+RELEASE_COMMANDS = frozenset({'key_up', 'mouse_up'})
+INPUT_COMMANDS = RELEASE_COMMANDS | {'click', 'mouse_down', 'move', 'move_relative', 'scroll',
+                                    'swipe', 'key_down', 'send_key', 'input_text'}
 
 
 class AgentError(Exception):
     """The agent replied with an error, or could not be reached."""
+
+
+class InputOutcomeUnknown(AgentError):
+    """Input may already have taken effect. Never retry it automatically."""
 
 
 def stream_request(spec) -> dict:
@@ -46,6 +54,21 @@ def parse_stream_request(req: dict):
             or type(req.get('capacity')) is not int or req['capacity'] != spec.capacity):
         raise ValueError('invalid stream layout or capacity')
     return spec
+
+
+def decision_request(packet, expires_ns: int) -> dict:
+    return dict(stream_request(packet.spec), seq=packet.seq, capture_ns=packet.capture_ns, expires_ns=expires_ns)
+
+
+def parse_decision(req: dict):
+    if not isinstance(req, dict):
+        raise ValueError('missing decision frame')
+    spec = parse_stream_request(req)
+    seq, capture, expires = (req.get(key) for key in ('seq', 'capture_ns', 'expires_ns'))
+    if (any(type(value) is not int or not 0 < value < 1 << 64 for value in (seq, capture, expires))
+            or expires <= capture):
+        raise ValueError('invalid decision sequence or lifetime')
+    return spec, seq, capture, expires
 
 
 def state_dir() -> str:

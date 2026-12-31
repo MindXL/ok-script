@@ -7,8 +7,8 @@ import time
 import numpy as np
 
 from ok.child_session import protocol
-from ok.child_session.protocol import AgentError
-from ok.child_session.stream import FrameStream, StreamError, StreamSpec, StreamStopped
+from ok.child_session.protocol import AgentError, InputOutcomeUnknown
+from ok.child_session.stream import FrameStream, StaleDecision, StreamError, StreamSpec, StreamStopped
 from ok.util.handler import ExitEvent
 from ok.util.logger import Logger
 
@@ -57,7 +57,8 @@ class AgentClient:
         info = self.agent_info()
         if not info or not info.get('port'):
             raise AgentError('child-session agent is not running')
-        if self._sock is not None and self._agent == (info.get('pid'), info.get('port')):
+        identity = (info.get('pid'), info.get('port'), info.get('token'))
+        if self._sock is not None and self._agent == identity:
             return
         self.close()
         try:
@@ -75,7 +76,7 @@ class AgentClient:
             self.close()
             raise
         self._hello = reply
-        self._agent = (info.get('pid'), info.get('port'))
+        self._agent = identity
         logger.info(f'connected to child-session agent pid={info.get("pid")} session={reply.get("session")} '
                     f'elevated={reply.get("elevated")}')
 
@@ -86,6 +87,12 @@ class AgentClient:
     def request(self, cmd: str, **kwargs):
         """Send one command; returns ``(reply, payload)``. Raises AgentError."""
         with self._lock:
+            if cmd in protocol.INPUT_COMMANDS or cmd in ('front', 'stream_input'):
+                try:
+                    self._connect()
+                except (OSError, ValueError) as exc:
+                    raise AgentError('child-session input handshake failed') from exc
+                return self._input_once(cmd, **kwargs)
             for attempt in (1, 2):
                 try:
                     self._connect()
@@ -93,7 +100,7 @@ class AgentClient:
                     break
                 except (OSError, ConnectionError, ValueError) as e:
                     self.close()
-                    if attempt == 2:
+                    if attempt == 2 or cmd.startswith('stream_'):
                         self.last_error = str(e)
                         raise AgentError(f'child-session agent call {cmd} failed: {e}') from e
             if reply.get('error'):
@@ -101,6 +108,67 @@ class AgentClient:
                 raise AgentError(reply['error'])
             self.last_error = None
             return reply, payload
+
+    def _input_once(self, cmd, **kwargs):
+        # From sendall onwards, even a failed write may have reached the agent.
+        # Input never enters the ordinary request retry loop.
+        try:
+            reply, payload = self._exchange(cmd, **kwargs)
+            error = reply.get('error')
+            accepted = reply.get('ok') is True and 'error' not in reply
+            rejected = (reply.get('ok', False) is False and isinstance(error, str) and bool(error.strip()))
+            if cmd == 'front' and reply.get('ok') is False and 'error' not in reply:
+                rejected = True  # Legacy foreground query returns a boolean.
+            if payload or reply.get('unknown', False) is not False or not (accepted or rejected):
+                raise ValueError('unconfirmed input')
+        except (OSError, ValueError) as exc:
+            self.close()
+            action = kwargs.get('action') if cmd == 'stream_input' else cmd
+            self.last_error = f'child-session {action} outcome unknown, input was not retried'
+            logger.error(self.last_error)
+            raise InputOutcomeUnknown(self.last_error) from exc
+        if error:
+            self.last_error = error
+            raise AgentError(error)
+        self.last_error = None
+        return reply, payload
+
+    def stream_input(self, stream, packet, expires_ns, action, params, *, check_current):
+        """Preflight and submit on the ordinary input socket, without reconnecting mid-action."""
+        release = action in protocol.RELEASE_COMMANDS
+        if action not in protocol.INPUT_COMMANDS:
+            raise ValueError('invalid stream input command')
+        spec = stream.spec
+        if packet.spec != spec:
+            raise StaleDecision('decision frame belongs to a different stream')
+        decision = protocol.decision_request(packet, expires_ns)
+        with self._lock:
+            try:
+                self._connect()
+                if (self._agent != stream._control._agent or self._hello.get('session') != spec.session_id):
+                    raise StreamStopped('child-session agent changed')
+                if protocol.STREAM_INPUT_CAPABILITY not in (self._hello.get('capabilities') or ()):
+                    raise AgentError('agent does not support decision-bound input')
+                if stream._input_socket is not None and stream._input_socket is not self._sock:
+                    raise StreamStopped('stream input connection changed')
+                if not release:
+                    # ChildSessionWindow.info() can be cached for a second.
+                    window, _ = self._exchange('window_info')
+                    if (not window.get('exists') or not window.get('foreground')
+                            or window.get('session') != spec.session_id or window.get('pid') != spec.pid
+                            or window.get('hwnd') != spec.hwnd or window.get('width') != spec.width
+                            or window.get('height') != spec.height):
+                        raise StreamStopped('stream target changed or lost focus')
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise AgentError('stream input preflight failed') from exc
+            # The task may have been paused or replaced while queued on this
+            # connection or during the target query. Never hold a frame mutex.
+            check_current()
+            if not release and not packet.capture_ns <= time.perf_counter_ns() < expires_ns:
+                raise StaleDecision('decision frame expired')
+            stream._input_socket = self._sock
+            return self._input_once('stream_input', action=action, params=params, decision=decision)[0]
 
     def call(self, cmd: str, **kwargs) -> dict:
         return self.request(cmd, **kwargs)[0]
@@ -116,6 +184,14 @@ class AgentClient:
         if not payload:
             return None
         return np.frombuffer(payload, np.uint8).reshape(reply['h'], reply['w'], 3)
+
+    def recover_frame(self, spec: StreamSpec):
+        """One fresh on-demand capture, only after the named writer has exited."""
+        reply, payload = self.request('stream_recover_frame', **protocol.stream_request(spec))
+        if (reply.get('ok') is not True or reply.get('w') != spec.width or reply.get('h') != spec.height
+                or len(payload) != spec.payload_size):
+            raise StreamStopped('could not recover a fresh frame for the original target')
+        return np.frombuffer(payload, np.uint8).reshape(spec.height, spec.width, 3)
 
     def start_stream(self, first_frame_timeout=3.0, *, on_invalidated=None, cancelled: ExitEvent | None = None):
         """Open an independent control connection. Cancellation covers startup.
@@ -141,6 +217,8 @@ class StreamClient:
 
     def __init__(self, project_dir, first_frame_timeout, *, on_invalidated=None, cancelled=None):
         self._control = AgentClient(project_dir)
+        # Bind at the first guarded action. The device owns the socket.
+        self._input_socket = None
         self._closed = threading.Event()
         self._callback_lock = threading.Lock()
         self._on_invalidated = on_invalidated

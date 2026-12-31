@@ -1,6 +1,6 @@
 # ChildSession 按任务启用共享内存持续截图
 
-基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1～S3 已实现帧传输、Agent 写线程、控制协议和任务上下文。决策帧绑定、输入保护及跨会话性能验收仍在计划中。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
+基线为 `v3.0.37`（`f1f9fb3`），开发分支为 `feature/child-session-stream`。S1～S4 已接入帧传输、Agent 写线程、控制协议、任务上下文和可选的决策帧输入保护。原生安装包、跨会话性能和长跑验收留待 S5。见[实施计划](child-session-stream-execution-plan.md)和 [Child session device](child-session-plan.md)。
 
 ## 1. 选型与范围
 
@@ -22,6 +22,7 @@
 |[DeviceManager.py](../../ok/device/DeviceManager.py)、[child_session.py](../../ok/device/capture_methods/child_session.py)|维持原 capture、window、interaction、client 的对象关联。流附着在当前 `ChildSessionCaptureMethod` 上，切换设备、替换截图对象和 `close()` 都撤销流。|
 |[client.py](../../ok/child_session/client.py)、[protocol.py](../../ok/child_session/protocol.py)|在现有握手中协商能力，新增有界的流控制请求。逐帧等待走本地事件，不占用输入连接的 `_lock`。|
 |[agent_server.py](../../ok/child_session/agent_server.py)|按连接管理流所有权，统一仲裁 `Agent.frame()` 与持续采集。复用 `GameWindow`、覆盖窗口刷新、裁剪和现有 WGC 实现。|
+|[ChildSessionInteraction](../../ok/device/interaction_methods/child_session.py)、[stream_input.py](../../ok/child_session/stream_input.py)、[agent_input.py](../../ok/child_session/agent_input.py)|沿用客户端坐标与按键转换，串行执行输入，校验决策帧并按代清理已按下的键鼠。|
 |[windows_graphics.py](../../ok/device/capture_methods/windows_graphics.py)|优先复用已有请求、取消与关闭能力，先测并发再决定是否需要改动。|
 |[stream.py](../../ok/child_session/stream.py)、[stream_win32.py](../../ok/child_session/stream_win32.py)、[stream_worker.py](../../ok/child_session/stream_worker.py)|分别负责帧与状态契约、Windows 映射和同步对象、Agent 写线程。原生 API 延迟导入，协议与状态机可用假时钟和内存替身单测。|
 
@@ -52,7 +53,29 @@ with self.capture_stream(first_frame_timeout=3.0) as stream:
 |`AgentError` 或其他 `StreamError`|检查开流或传输错误。仅在确认原目标和采集状态安全时，才在上下文外显式改用按需截图。|
 |`TaskDisabledException`、`FinishedException`|任务取消或程序退出，交还执行器处理。|
 
-流异常见 [stream.py](../../ok/child_session/stream.py)。[StreamPaused](../../ok/task/capture_stream.py) 继承 `StreamStopped`。`AgentError` 见 [protocol.py](../../ok/child_session/protocol.py)。S3 沿用原输入接口，尚未校验输入所依据的决策帧。
+流异常见 [stream.py](../../ok/child_session/stream.py)。[StreamPaused](../../ok/task/capture_stream.py) 继承 `StreamStopped`。`AgentError` 见 [protocol.py](../../ok/child_session/protocol.py)。
+
+### 绑定决策帧
+
+需要按画面操作时，使用当前流返回的输入对象。示例中 0.5 秒为任务选取的有效期，坐标为客户区像素。
+
+```python
+with self.capture_stream() as stream:
+    packet = stream.wait_next(timeout=0.15)
+    if packet is not None and ready_to_click(packet.image):
+        inputs = stream.input_for(packet, max_age=0.5)
+        inputs.click(120, 80)
+```
+
+- 只有本次执行在执行器线程上收到的最近一张 `FramePacket` 可绑定。任务消费下一帧或重置场景后，旧绑定不能再发动作。一次等帧超时、调试读图和写端继续发布不会推进任务游标。
+- `max_age` 为正数，单位为秒，从 `capture_ns` 算起。识别、排队、传输、点击前悬停和拖动都计入帧龄。预留足够的操作时间。Agent 只保存最近 1024 次发布的采集时间用于核对序号，超出记录范围的帧也会被拒绝。
+- 输入对象沿用 `ChildSessionInteraction` 的方法，例如 `click`、`move_relative`、`send_key`、`send_key_down` 和 `send_key_up`。`swipe` 的持续时间使用毫秒。原来的 `self.click()` 等任务方法仍是未绑定输入，调用方需要主动选择绑定。
+- 主端检测到帧过期或已被替换时抛出 `StaleDecision`，可等待新帧重新识别。Agent 拒绝、连接故障或目标变化会使当前绑定失效。遇到 `InputOutcomeUnknown` 时，动作可能已部分或全部执行。先确认画面结果，禁止直接重发。它继承 `AgentError`，应在处理一般错误之前捕获。
+- 持续按键用 `try/finally` 调用同一输入对象的 `send_key_up` 或 `mouse_up`。释放不依赖帧龄、当前游标或前台。停流或连接断开时 Agent 也会清理自己登记的按键，旧代的延迟释放不能影响新代。若驱动持续拒绝抬起，新一代的绑定动作会被拒绝，此时应先确认键鼠已释放。
+
+### 显式恢复按需截图
+
+若已经成功进入流，采集故障后先退出上下文。需要恢复时，在同一次任务中调用 `frame = stream.recover_frame()`。该调用只申请一次新截图，成功后 `self.frame` 更新为这张图。必须重新识别画面。若原写线程仍占用采集、已换代、设备变化、目标失焦或尺寸改变，恢复会报错，任务应停止。旧 Agent 不支持开流时可以沿用原来的按需路径。普通 `self.next_frame()` 跟随当前设备，不核验已经退出的流。
 
 ## 3. 数据与控制协议
 
@@ -106,7 +129,11 @@ with self.capture_stream(first_frame_timeout=3.0) as stream:
 |窗口变化、失焦、尺寸变化、RDP 断开或 Agent 重启|立即禁止旧代继续驱动动作。恢复后重新核对身份、前台、尺寸及首张新帧，通知任务重新识别。禁止自动跨目标续跑。|
 |采集线程失败或卡死|控制面保持响应并暴露错误。确认写端已释放且原目标仍有效，才允许显式切回原生并获取新帧。不能确认时停任务，不能静默使用缓存。|
 
-流失效与输入必须一起验证。原有 `ChildSessionInteraction` 及下游目标校验继续保留。对流任务新增可选的决策帧绑定，包含代号、序号、目标和有效期。主端发送前与 Agent 执行前都检查，禁止在断线重试时重放一次性动作。未绑定的旧接口不能宣称具有旧帧保护。释放已按下的键鼠需要单独保留清理路径。与停止同时发生的输入以 Agent 最后一次校验为界，记录已提交但未收到回执的未知结果，不自动重发。
+主端通过普通输入连接协商 `frame_stream_input_v1`，比对控制连接对应的 Agent 实例，绕过窗口信息缓存重新查询目标。发送 `stream_input` 前再次检查任务、设备、停止事件和截止时间。旧 Agent 不支持该命令时直接报错。决策字段沿用 `stream_start` 的目标和布局，加上 `seq`、`capture_ns` 与绝对截止时间 `expires_ns`。
+
+Agent 执行前复查当前代、发布记录、WTS 会话状态、PID、HWND、尺寸、前台和停止事件。绑定操作保留遮挡检查，失焦时不尝试抢回前台。停止与输入竞争时以每次实际输入前的最后一次校验为界，已发出的动作无法撤回。提交后丢失回执、回执无效或部分执行时报告结果未知。普通输入与绑定输入都不会因套接字异常自动重发。
+
+每代流固定使用同一 WGC 会话。原生会话报错后，写端先撤销本代，再取消请求和关闭采集。写端开始发布后，如果连续 5 秒没有新发布，下一次心跳、输入校验或调试读图会使本代失效并报告 `CaptureStalled`。写线程退出前继续独占采集。专用的 `stream_recover_frame` 会核对最后一代已经退出，在按需采集前后复查原目标，并拒绝采集中途换代的结果。
 
 ## 5. 分阶段交付
 

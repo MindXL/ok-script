@@ -86,11 +86,57 @@ def test_stop_timeout_keeps_capture_exclusive_until_close(worker, monkeypatch):
     assert producer.status()['error_type'] == 'RuntimeError'
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows WGC implementation')
+@pytest.mark.parametrize('blocked', ['cancel', 'close'])
+def test_native_failure_revokes_input_before_blocking_teardown(worker, monkeypatch, blocked):
+    from ok.device.capture_methods import windows_graphics as wgc
+
+    producer, endpoint = worker
+    producer.agent.window.app_exit_event = producer.agent.exit_event
+    endpoint.publish.return_value = 1
+    session = Mock(closed=False, stale=False, failure='')
+    closing, resume = threading.Event(), threading.Event()
+
+    def teardown():
+        if session.closed:
+            closing.set()
+            assert resume.wait(3)
+
+    def read(timeout):
+        if session.wait.call_count == 1:
+            return np.ones((24, 32, 3), np.uint8)
+        session.closed = True
+        session.failure = 'device removed'
+        raise RuntimeError(session.failure)
+
+    session.wait.side_effect = read
+    getattr(session, blocked).side_effect = teardown
+    monkeypatch.setattr(wgc.WindowsGraphicsCaptureMethod, 'get_capture_hwnd', lambda self: 4)
+    monkeypatch.setattr(wgc.WindowsGraphicsCaptureMethod, '_open_session', lambda *args: session)
+    monkeypatch.setattr(wgc.WindowsGraphicsCaptureMethod, 'crop_image', lambda self, frame: frame)
+    monkeypatch.setattr(wgc, 'composite_hwnds', lambda frame, *args: frame)
+    producer.start()
+    try:
+        assert closing.wait(2)
+        assert producer.status()['state'] == 'stopping'
+        assert producer.status()['error_type'] == 'RuntimeError'
+        endpoint.stop.assert_called()
+        captured = endpoint.publish.call_args.args[1]
+        with pytest.raises(StreamStopped):
+            producer.check_input(producer.spec, 1, captured, captured + 5_000_000_000)
+        assert producer.agent._capture_lock.locked()
+    finally:
+        resume.set()
+    assert producer.stop()
+    session.close.assert_called_once()
+    assert producer.status()['state'] == 'failed'
+
+
 def test_target_changes_during_capture_discard_frame(worker, monkeypatch):
     producer, endpoint = worker
     capture = Mock()
 
-    def replace_target(timeout, *, cancelled):
+    def replace_target(timeout, *, cancelled, pinned_session):
         producer.agent.validate_target.side_effect = ValueError('changed')
         return np.zeros((24, 32, 3), np.uint8)
 
@@ -100,6 +146,25 @@ def test_target_changes_during_capture_discard_frame(worker, monkeypatch):
     producer.thread.join(1)
     assert producer.status()['state'] == 'failed'
     assert producer.status()['error_type'] == 'ValueError'
+    endpoint.publish.assert_not_called()
+    capture.close.assert_called_once()
+
+
+@pytest.mark.parametrize('reopened', [True, False])
+def test_native_session_retirement_ends_the_generation(worker, monkeypatch, reopened):
+    producer, endpoint = worker
+    capture = Mock()
+
+    def lose_session(timeout, *, cancelled, pinned_session):
+        capture.session = Mock() if reopened else None
+        return np.zeros((24, 32, 3), np.uint8) if reopened else None
+
+    capture.get_frame_for_probe.side_effect = lose_session
+    monkeypatch.setattr(stream_worker, '_open_capture', lambda window: capture)
+    producer.start()
+    producer.thread.join(1)
+    assert producer.status()['error_type'] == 'CaptureUnavailable'
+    capture.get_frame_for_probe.assert_called_once()
     endpoint.publish.assert_not_called()
     capture.close.assert_called_once()
 

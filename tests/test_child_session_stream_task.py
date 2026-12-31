@@ -3,13 +3,14 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from ok.child_session.stream import FrameStream, StreamBusy, StreamStopped
+from ok.child_session.stream import FrameStream, StaleDecision, StreamBusy, StreamStopped
 from ok.device.DeviceManager import DeviceManager
 from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
@@ -225,6 +226,61 @@ def test_other_readers_do_not_consume_or_overwrite_task_frame(running):
         assert stream.wait_next(timeout=0).seq == 3
 
 
+def test_decision_requires_exact_task_packet_and_valid_capture_age(running, monkeypatch):
+    task, executor, client, app = running
+    with task.capture_stream() as stream, ThreadPoolExecutor(1) as pool:
+        app.publish(2)
+        packet = stream.wait_next(timeout=0)
+        monkeypatch.setattr('ok.task.capture_stream.time.perf_counter_ns', app.slot.clock)
+        for age in (True, 0, -1, float('nan'), float('inf')):
+            with pytest.raises(ValueError):
+                stream.input_for(packet, max_age=age)
+        with pytest.raises(StaleDecision):
+            stream.input_for(replace(packet), max_age=.2)
+        inputs = stream.input_for(packet, max_age=.2)
+        with pytest.raises(StreamBusy):
+            pool.submit(inputs.click, 1, 2).result(1)
+        client.stream_input.assert_not_called()
+        app.publish(3)
+        assert stream.wait_next(after_seq=3, timeout=0) is None
+        inputs.send_key_down('a')
+        assert client.stream_input.call_args.args[1:] == (packet, 200000020, 'key_down', {'key': 'a'})
+        app.slot.now = 200000020
+        with pytest.raises(StaleDecision):
+            inputs.move_relative(5, 6)
+        assert task.frame is packet.image
+        longer = stream.input_for(packet, max_age=1)
+        assert task.next_frame() is not packet.image
+        with pytest.raises(StaleDecision):
+            longer.click(4, 5)
+        inputs.send_key_up('a')  # Cleanup survives both age and cursor changes.
+        assert client.stream_input.call_args.args[3] == 'key_up'
+    with pytest.raises(StreamStopped):
+        longer.send_key('a')
+    inputs.send_key_up('a')  # Revocation already owns this release.
+    assert client.stream_input.call_count == 2
+    assert_empty(executor)
+
+
+def test_decision_rechecks_task_after_waiting_for_input_connection(running, monkeypatch):
+    task, executor, client, app = running
+    with task.capture_stream() as stream:
+        app.publish(2)
+        packet = stream.wait_next(timeout=0)
+        monkeypatch.setattr('ok.task.capture_stream.time.perf_counter_ns', app.slot.clock)
+
+        def delayed(*args, check_current):
+            executor.pause()
+            check_current()
+            pytest.fail('sent a pending input across pause')
+
+        client.stream_input.side_effect = delayed
+        with pytest.raises(StreamStopped):
+            stream.input_for(packet, max_age=.1).click(4, 5)
+        assert app.slot.stopped
+        assert_empty(executor)
+
+
 @pytest.mark.parametrize('action,error', [
     ('pause', StreamStopped), ('task_pause', StreamStopped),
     ('disable', TaskDisabledException), ('stop', FinishedException),
@@ -290,3 +346,29 @@ def test_in_flight_on_demand_frame_cannot_repopulate_cache_after_stream(running)
     assert task.next_frame() is None
     assert_empty(executor)
     executor.blur_overlay_processor.next_frame.assert_called_once()
+
+
+@pytest.mark.parametrize('when', ['copy', 'blur', 'pause'])
+def test_recovery_revoked_during_snapshot_or_blur_does_not_publish(running, when):
+    task, executor, client, app = running
+    manager = DeviceManager.__new__(DeviceManager)
+    manager.capture_method, manager.interaction = executor.method, executor.interaction
+    executor.device_manager = manager
+    with task.capture_stream() as stream:
+        app.publish(2)
+        stream.wait_next(timeout=0)
+
+    class InterruptedImage(np.ndarray):
+        def copy(self):
+            if when == 'copy':
+                manager.capture_method = None
+            if when == 'pause':
+                executor.pause()
+            return super().copy()
+
+    if when == 'blur':
+        executor.blur_overlay_processor.next_frame.side_effect = lambda _: setattr(manager, 'capture_method', None)
+    client.recover_frame.return_value = pattern(3).view(InterruptedImage)
+    with pytest.raises(StreamStopped):
+        stream.recover_frame()
+    assert_empty(executor)

@@ -7,6 +7,14 @@ import numpy as np
 
 from .stream import FrameStream, StreamError, StreamSpec, StreamStopped
 
+# Allow a full WGC probe plus scheduling slack. Heartbeats can retire a
+# stalled generation even when the native call never returns.
+STALL_TIMEOUT = 5.0
+
+
+class CaptureStalled(StreamError):
+    """No publication for longer than a complete native probe."""
+
 
 class CaptureUnavailable(StreamError):
     """The native WGC session could not start for the bound window."""
@@ -33,26 +41,65 @@ class StreamWorker:
         self._stream = None
         self._state = 'starting'
         self._seq = self._empty_frames = 0
+        self._progress = time.monotonic()
+        self._last_input_seq = 0
         self._error_type = None
 
     def start(self):
         self.thread.start()
 
     def status(self):
+        self._check_health()
         with self._lock:
             return dict(ok=True, state=self._state, seq=self._seq,
                         error_type=self._error_type, empty_frames=self._empty_frames)
 
+    def _check_health(self):
+        with self._lock:
+            if self._state != 'running':
+                return
+            stream = self._stream
+            stalled = time.monotonic() - self._progress >= STALL_TIMEOUT
+        try:
+            if stalled:
+                raise CaptureStalled
+            self.agent.validate_target(self.spec)
+            stream.check_running()
+        except StreamStopped:
+            self._revoke()
+        except Exception as exc:
+            self._revoke(exc)
+
+    def check_input(self, spec, seq, capture_ns, expires_ns):
+        """Final gate on the input thread, independent of the capture lock."""
+        if spec != self.spec:
+            raise StreamStopped('stream target or generation changed')
+        self._check_health()
+        with self._lock:
+            if self._state != 'running' or self._cancelled():
+                raise StreamStopped('stream stopped or target unavailable')
+            if seq < self._last_input_seq or not self._stream.was_published(seq, capture_ns):
+                raise StreamError('decision frame is stale or unknown')
+            if not capture_ns <= time.perf_counter_ns() < expires_ns:
+                raise StreamError('decision frame expired')
+            self._stream.check_running()
+            self._last_input_seq = seq
+
     def _revoke(self, error=None):
         with self._lock:
+            first = not self._stop.is_set()
             self._stop.set()
-            if error is not None:
+            if error is not None and not self._error_type:
                 self._error_type = type(error).__name__
             if self._state in ('starting', 'running'):
                 self._state = 'stopping'
             stream = self._stream
-        if stream is not None:
-            stream.stop()
+        try:
+            if stream is not None:
+                stream.stop()
+        finally:
+            if first:
+                self.agent.release_stream_inputs(self)
 
     def stop(self, timeout=1.0):
         self._revoke()
@@ -65,6 +112,7 @@ class StreamWorker:
         return True
 
     def latest(self):
+        self._check_health()
         with self._lock:
             if self._state != 'running':
                 return None
@@ -111,6 +159,7 @@ class StreamWorker:
     def _produce(self, stream):
         def cancelled():
             stream.check_running()
+            self.agent.validate_target(self.spec)
             return self._cancelled()
 
         capture = None
@@ -121,15 +170,20 @@ class StreamWorker:
             if self._cancelled():
                 return
             capture = _open_capture(self.agent.window)
+            session = capture.session
             while not self._cancelled():
                 self.agent.validate_target(self.spec)
                 self.agent.window.refresh_overlays()
                 # Poll cancellation within a single request. Restarting it
                 # every 50 ms would discard slower GPU readbacks indefinitely.
-                image = capture.get_frame_for_probe(4, cancelled=cancelled)
+                image = capture.get_frame_for_probe(4, cancelled=cancelled, pinned_session=session)
                 capture_ns = time.perf_counter_ns()
                 if self._cancelled():
                     break
+                # WGC's on-demand path can silently retire and reopen a failed
+                # native session. A decision must never cross that boundary.
+                if capture.session is not session:
+                    raise CaptureUnavailable
                 self.agent.validate_target(self.spec)
                 if image is None:
                     stream.check_running()
@@ -140,6 +194,7 @@ class StreamWorker:
                 seq = stream.publish(np.ascontiguousarray(image), capture_ns)
                 with self._lock:
                     self._seq = seq
+                    self._progress = time.monotonic()
                     if not self._stop.is_set():
                         self._state = 'running'
         except StreamStopped:

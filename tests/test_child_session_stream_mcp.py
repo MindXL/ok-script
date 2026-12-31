@@ -31,7 +31,7 @@ def child_task(server, development):
     frames = queue.Queue()
     dev.app.publish = lambda value: frames.put(np.full_like(IMAGE, value))
 
-    def capture(timeout, *, cancelled):
+    def capture(timeout, *, cancelled, pinned_session):
         while not cancelled():
             try:
                 return frames.get(timeout=.01)
@@ -74,6 +74,44 @@ assert self.executor.get_frame_snapshot() is None
     assert result['state'] == 'succeeded', result
     agent.probe.close.assert_called_once()
     assert not dev.runner.screenshot()['cached']
+    agent.legacy.do_get_frame_wait.assert_called_once()
+
+
+def test_task_binds_input_to_consumed_packet_and_recovers_with_new_pixels(child_task):
+    require_global_mapping()
+    dev, agent = child_task
+    dev.app.publish(1)
+    run = dev.runner.run_code("""
+from ok.child_session.stream import StaleDecision, StreamStopped
+with self.capture_stream() as stream:
+    self._app.publish(2)
+    packet = stream.wait_next(timeout=2)
+    inputs = stream.input_for(packet, max_age=2)
+    inputs.click(10, 8, key='right')
+    inputs.send_key_down('a')
+    self._app.publish(3)
+    assert (self.next_frame() == 3).all()
+    inputs.send_key_up('a')
+    try:
+        inputs.click(1, 2)
+    except StaleDecision:
+        pass
+    else:
+        raise AssertionError('previous task packet accepted')
+    try:
+        stream.recover_frame()
+    except StreamStopped:
+        pass
+    else:
+        raise AssertionError('recovered while stream was active')
+frame = stream.recover_frame()
+assert self.frame is frame and (frame == 71).all()
+""")
+    result = wait_run(dev.runner, run['run_id'])
+    assert result['state'] == 'succeeded', result
+    agent.input.click.assert_called_once_with(4, 10, 8, 'right', .05)
+    agent.input.key_down.assert_called_once_with(4, 'a')
+    agent.input.key_up.assert_called_once_with(4, 'a')
     agent.legacy.do_get_frame_wait.assert_called_once()
 
 

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from ok.child_session import client, protocol
-from ok.child_session.stream import FrameStream, StreamError, StreamSpec, StreamStopped
+from ok.child_session.stream import FramePacket, FrameStream, StreamError, StreamSpec, StreamStopped
 from ok.util.handler import ExitEvent
 
 HELLO = dict(session=2, ok=True, capabilities=['frame_stream_v1'])
@@ -34,6 +34,17 @@ def test_wire_contract_rejects_invalid_fields(key, value):
     req[key] = value
     with pytest.raises(ValueError):
         protocol.parse_stream_request(req)
+
+
+def test_decision_contract_binds_stream_sequence_and_absolute_age():
+    spec = StreamSpec(2, 42, 17, 3, 1)
+    packet = FramePacket(spec, 5, 100, 110, 120, Mock())
+    request = json.loads(json.dumps(protocol.decision_request(packet, 200)))
+    assert protocol.parse_decision(request) == (spec, 5, 100, 200)
+    for bad in (None, {}, {'seq': False}, {'seq': 0}, {'seq': 1 << 64}, {'capture_ns': -1},
+                {'expires_ns': 100}, {'expires_ns': 101.0}, {'hwnd': 0}, {'generation': 'invalid'}):
+        with pytest.raises(ValueError):
+            protocol.parse_decision({**request, **bad} if bad else bad)
 
 
 @pytest.fixture
@@ -80,6 +91,28 @@ def test_old_agent_still_supports_native_frame(peer):
     assert connect.call_count == 2
 
 
+@pytest.mark.parametrize('reply', [
+    {'ok': True, 'error': 'rejected'}, {'error': True}, {'ok': True, 'unknown': []},
+    ({'ok': True}, b'unexpected'), {'ok': 1}, {'ok': True, 'unknown': True}, {},
+])
+def test_invalid_input_ack_is_unknown_without_replay(peer, reply):
+    queue, _, connect = peer
+    requests = queue(HELLO, reply)
+    agent = client.AgentClient('project')
+    with pytest.raises(protocol.InputOutcomeUnknown):
+        agent.call('send_key', key='a')
+    assert connect.call_count == 1
+    assert [r['cmd'] for r in requests()] == ['hello', 'send_key']
+
+
+def test_legacy_foreground_false_is_a_valid_ack(peer):
+    queue, _, _ = peer
+    queue(HELLO, {'ok': False})
+    agent = client.AgentClient('project')
+    assert agent.call('front') == {'ok': False}
+    agent.close()
+
+
 @pytest.mark.parametrize('invalid', [dict(session=3), dict(foreground=False), dict(pid=None), dict(width=0)])
 def test_validate_target_before_creating_mapping(peer, invalid):
     queue, _, _ = peer
@@ -110,6 +143,60 @@ def test_dedicated_authenticated_connection_and_idempotent_close(peer):
         dict(cmd='stream_status', generation=stream.spec.generation.hex()),
         dict(cmd='stream_stop', generation=stream.spec.generation.hex()),
     ]
+
+
+@pytest.mark.parametrize('changed', [None, {'foreground': False}, {'session': 3}, {'pid': 99},
+                                     {'hwnd': 10}, {'width': 4}, {'height': 4}, {'exists': False}])
+def test_preflight_fails_closed_without_forwarding_to_legacy_input(peer, changed):
+    queue, _, _ = peer
+    hello = dict(HELLO, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY])
+    queue(hello, WINDOW, STARTED, STOPPED)
+    requests = queue(hello, dict(WINDOW, **changed)) if changed else queue(HELLO)
+    client_socket = client.AgentClient('project')
+    with client_socket.start_stream() as stream:
+        packet = FramePacket(stream.spec, 2, 100, 110, 120, Mock())
+        with pytest.raises(StreamStopped if changed else protocol.AgentError):
+            client_socket.stream_input(stream, packet, 200, 'click', {}, check_current=Mock())
+    client_socket.close()
+    assert [r['cmd'] for r in requests()] == (['hello', 'window_info'] if changed else ['hello'])
+
+
+def test_agent_replacement_with_same_pid_and_port_is_not_the_same_instance(peer, monkeypatch):
+    queue, _, _ = peer
+    hello = dict(HELLO, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY])
+    queue(hello, WINDOW, STARTED, STOPPED)
+    original = queue(hello, dict(ok=True))
+    replacement = queue(hello)
+    agent = client.AgentClient('project')
+    with agent.start_stream() as stream:
+        agent.call('ping')
+        monkeypatch.setattr(agent, 'agent_info', lambda: dict(port=123, pid=5, token='replacement'))
+        packet = FramePacket(stream.spec, 2, 100, 110, 120, Mock())
+        with pytest.raises(StreamStopped, match='agent changed'):
+            agent.stream_input(stream, packet, 200, 'key_down', {'key': 'a'}, check_current=Mock())
+    agent.close()
+    assert [r['cmd'] for r in original()] == ['hello', 'ping']
+    assert [r['cmd'] for r in replacement()] == ['hello']
+
+
+def test_reopened_input_connection_cannot_resume_a_previous_decision(peer, monkeypatch):
+    queue, _, _ = peer
+    hello = dict(HELLO, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY])
+    queue(hello, WINDOW, STARTED, STOPPED)
+    original = queue(hello, WINDOW, dict(ok=True))
+    replacement = queue(hello, dict(ok=True))
+    agent = client.AgentClient('project')
+    monkeypatch.setattr(client.time, 'perf_counter_ns', lambda: 150)
+    with agent.start_stream() as stream:
+        packet = FramePacket(stream.spec, 2, 100, 110, 120, Mock())
+        agent.stream_input(stream, packet, 200, 'click', {}, check_current=Mock())
+        agent.close()
+        assert agent.call('ping')['ok']
+        with pytest.raises(StreamStopped, match='connection changed'):
+            agent.stream_input(stream, packet, 200, 'click', {}, check_current=Mock())
+    agent.close()
+    assert [r['cmd'] for r in original()] == ['hello', 'window_info', 'stream_input']
+    assert [r['cmd'] for r in replacement()] == ['hello', 'ping']
 
 
 def test_first_frame_timeout_revokes_before_stopping(peer):

@@ -24,6 +24,10 @@ class StreamStopped(StreamError):
     """The generation was revoked or the endpoint was closed."""
 
 
+class StaleDecision(StreamError):
+    """The decision frame expired or is no longer the task's current packet."""
+
+
 class InvalidFrame(StreamError):
     """The slot or frame does not match the negotiated contract."""
 
@@ -137,6 +141,9 @@ class FrameStream:
         self._consumer = threading.Lock()
         self._cursor = 0
         self._observed = 0
+        # Only the writer authenticates decision timestamps. Retain bounded
+        # metadata, never old images or references to the mapped view.
+        self._publications = [None] * 1024 if writer else None
         self._lifetime = threading.Lock()
         self._closed = False
         self._active = 0
@@ -230,6 +237,11 @@ class FrameStream:
             self._transport.stop()
             raise
 
+    def was_published(self, seq: int, capture_ns: int) -> bool:
+        """Check a recent publication without contending with the next pixel copy."""
+        records = self._publications
+        return records is not None and records[seq % len(records)] == (seq, capture_ns)
+
     def publish(self, image: np.ndarray, capture_ns: int) -> int:
         """Publish one packed BGR image. Conversion belongs outside the mutex."""
         if not self._writer:
@@ -253,6 +265,9 @@ class FrameStream:
                     _FRAME.pack_into(slot, _BINDING.size, _PUBLISHED, self.spec.payload_size,
                                      capture_ns, publish_ns, seq + 1)
                     self._observed = seq + 1
+                    # A polling reader can act immediately after unlock, even
+                    # before notify() returns. Replace a whole immutable pair.
+                    self._publications[(seq + 1) % len(self._publications)] = (seq + 1, capture_ns)
                 transport.check_running()
                 transport.notify()
                 return seq + 1

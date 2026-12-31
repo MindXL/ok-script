@@ -289,7 +289,7 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
         finally:
             self.get_frame_lock.release()
 
-    def get_frame_for_probe(self, timeout, *, cancelled=None):
+    def get_frame_for_probe(self, timeout, *, cancelled=None, pinned_session=None):
         """Try to produce a frame within the caller's absolute time budget.
 
         Unlike BaseCaptureMethod.get_frame(), this deliberately propagates
@@ -297,6 +297,8 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
         from a WGC instance that actually failed to produce a frame.
         The optional cancellation check runs between session waits, while
         keeping one native frame request pending across slow readbacks.
+        A caller pinning the current session owns failure teardown. It must
+        close the capture on error, after revoking its consumers.
         """
         timeout = max(0.0, float(timeout))
         deadline = time.monotonic() + timeout
@@ -305,7 +307,7 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
             raise CaptureBusyException('Windows Graphics Capture is busy')
 
         try:
-            return self._do_get_frame(frame_deadline=deadline, cancelled=cancelled)
+            return self._do_get_frame(frame_deadline=deadline, cancelled=cancelled, pinned_session=pinned_session)
         finally:
             self.get_frame_lock.release()
 
@@ -380,11 +382,17 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
         finally:
             self.get_frame_lock.release()
 
-    def _do_get_frame(self, frame_deadline=None, recognition=None, region=None, cancelled=None):
+    def _do_get_frame(self, frame_deadline=None, recognition=None, region=None, cancelled=None, pinned_session=None):
         if self.exit_event.is_set():
             return None
         with self.lock:
-            if not self.start_or_stop() or self.session is None:
+            if pinned_session is not None:
+                # Refreshing a failed session can block in cancel/close. Pass
+                # the failure to the stream owner before touching the driver.
+                if (self.session is not pinned_session or pinned_session.closed or pinned_session.stale
+                        or self.capture_target_signature != self.hwnd_window.capture_target_signature):
+                    raise RuntimeError('pinned WGC session unavailable')
+            elif not self.start_or_stop() or self.session is None:
                 return None
             session = self.session
             generation = self._frame_cancel_generation
@@ -403,6 +411,7 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
 
         if frame_deadline is None:
             frame_deadline = time.monotonic() + WGC_FRAME_WAIT_TIMEOUT
+        cancel_request = True
         try:
             # ExitEvent cannot wake a native wait. Poll it at most 50 ms apart.
             while not self.exit_event.is_set() and generation == self._frame_cancel_generation:
@@ -412,20 +421,26 @@ class WindowsGraphicsCaptureMethod(BaseWindowsCaptureMethod):
                 if remaining <= 0:
                     return None
                 if session.closed:
+                    if pinned_session is not None:
+                        raise RuntimeError('pinned WGC session closed')
                     self._retire_failed_session(session)
                     return None
                 try:
                     frame = session.wait(min(remaining, .05))
                 except RuntimeError:
-                    if self._retire_failed_session(session):
+                    if pinned_session is None and self._retire_failed_session(session):
                         return None
                     raise
                 if frame is not None:
                     break
             else:
                 return None
+        except BaseException:
+            # On a pinned failure close() will cancel after invalidation.
+            cancel_request = pinned_session is None
+            raise
         finally:
-            if self.session is session:
+            if cancel_request and self.session is session:
                 session.cancel()
 
         self._gpu_failures = 0

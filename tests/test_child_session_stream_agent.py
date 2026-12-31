@@ -34,7 +34,7 @@ def server(monkeypatch, tmp_path):
     agent.probe = Mock()
     agent.waiting = threading.Event()
 
-    def probe(timeout, *, cancelled):
+    def probe(timeout, *, cancelled, pinned_session):
         if agent.probe.get_frame_for_probe.call_count == 1:
             return IMAGE
         agent.waiting.set()

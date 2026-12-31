@@ -14,10 +14,11 @@ logger = Logger.get_logger(__name__)
 
 class ChildSessionInteraction(BaseInteraction):
 
-    def __init__(self, capture, hwnd_window=None, client=None):
+    def __init__(self, capture, hwnd_window=None, client=None, *, bound_call=None):
         super().__init__(capture)
         self.hwnd_window = hwnd_window
         self._client = client
+        self._bound_call = bound_call
 
     @property
     def client(self):
@@ -35,6 +36,10 @@ class ChildSessionInteraction(BaseInteraction):
         self._client = value
 
     def _call(self, cmd, **kwargs):
+        if self._bound_call is not None:
+            # A task that opted into frame checks must see refusals and
+            # ambiguous outcomes. Never downgrade a failed check to call().
+            return self._bound_call(cmd, **kwargs)
         try:
             return self.client.call(cmd, **kwargs)
         except AgentError as e:
