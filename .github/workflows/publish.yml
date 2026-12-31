@@ -1,15 +1,33 @@
-name: Publish to PyPI
+name: Publish MindXL Release
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*\+mindxl.*'
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    if: github.repository == 'MindXL/ok-script'
+    runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.parse.outputs.package }}
+    steps:
+      - name: Validate MindXL release tag
+        id: parse
+        shell: bash
+        run: |
+          number='(0|[1-9][0-9]*)'
+          pattern="^v$number[.]$number[.]$number[+]mindxl[.][1-9][0-9]*$"
+          [[ "$GITHUB_REF_NAME" =~ $pattern ]] || { echo "Invalid MindXL tag" >&2; exit 1; }
+          echo "package=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
+    env:
+      OK_SCRIPT_BUILD_VERSION: ${{ needs.version.outputs.package }}
     name: Build ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -26,16 +44,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: x64
-
-      - name: Select version for release or branch validation
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="0.0.0.dev$GITHUB_RUN_NUMBER"
-          fi
-          echo "OK_SCRIPT_BUILD_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Install build and smoke test tools
         run: python -m pip install --upgrade build twine numpy
@@ -63,11 +71,18 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  publish:
-    name: Build and publish
-    needs: build
+  release:
+    name: Verify distributions and publish GitHub Release
+    needs: [version, build]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
@@ -75,56 +90,36 @@ jobs:
           merge-multiple: true
 
       - name: Require all four Windows wheels and the portable distributions
+        env:
+          VERSION: ${{ needs.version.outputs.package }}
+        shell: bash
         run: |
-          set -eu
-          version="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF_TYPE" != tag ]]; then version="0.0.0.dev$GITHUB_RUN_NUMBER"; fi
-          base="dist/ok_script-$version"
-          test -f "$base.tar.gz"
-          test -f "$base-py3-none-any.whl"
+          base="dist/ok_script-$VERSION"
+          test -s "$base.tar.gz"
+          test -s "$base-py3-none-any.whl"
           for abi in cp311 cp312 cp313 cp314; do
-            test -f "$base-$abi-$abi-win_amd64.whl"
+            test -s "$base-$abi-$abi-win_amd64.whl"
           done
           test "$(find dist -type f | wc -l)" -eq 6
-
-      - name: Publish to PyPI
-        if: github.ref_type == 'tag'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
-
-  release:
-    name: Create GitHub release
-    if: github.ref_type == 'tag'
-    needs: publish
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out release history
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Generate release notes
         shell: bash
         run: |
-          previous_tag=$(git tag --sort=-version:refname | awk -v current="$GITHUB_REF_NAME" '$0 != current { print; exit }')
-          if [[ -z "$previous_tag" ]]; then
-            echo "**Release Note $GITHUB_REF_NAME:**" > RELEASE_NOTES.md
-            git log --no-merges --format='- %s' "$GITHUB_REF_NAME" >> RELEASE_NOTES.md
-          else
-            printf '**Release Note %s -> %s:**\n\n' "$previous_tag" "$GITHUB_REF_NAME" > RELEASE_NOTES.md
-            git log --no-merges --format='- %s' "$previous_tag..$GITHUB_REF_NAME" >> RELEASE_NOTES.md
-          fi
-          printf '\n[PyPI](https://pypi.org/project/ok-script/%s/)\n' "${GITHUB_REF_NAME#v}" >> RELEASE_NOTES.md
+          upstream="${GITHUB_REF_NAME%%+*}"
+          git fetch --no-tags https://github.com/ok-oldking/ok-script.git "refs/tags/$upstream"
+          base=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git merge-base --is-ancestor "$base" HEAD
+          previous=$(git describe --tags --first-parent --abbrev=0 --match 'v*+mindxl.*' HEAD^1 || true)
+          {
+            printf 'Based on [ok-script %s](https://github.com/ok-oldking/ok-script/releases/tag/%s).\n\n' "$upstream" "$upstream"
+            git log --no-merges --format='- %s' "${previous:-$base}..HEAD"
+            printf '\n[Wheel index](https://mindxl.github.io/ok-script/wheels/)\n'
+          } > RELEASE_NOTES.md
 
-      - name: Create release for tag
+      - name: Publish all six files on the existing tag
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          release_flags=()
-          if [[ "$GITHUB_REF_NAME" =~ (a|b|rc|dev)[0-9]+ ]]; then
-            release_flags+=(--prerelease --latest=false)
-          fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md "${release_flags[@]}"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
