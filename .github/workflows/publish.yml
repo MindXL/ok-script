@@ -123,3 +123,73 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+
+  pages:
+    name: Publish wheel index
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: mindxl-wheel-index
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}wheels/
+    steps:
+      - name: List published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+
+      - name: Rebuild the pip find-links page
+        shell: python
+        run: |
+          import html
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          links = {}
+          for page in json.loads(Path("releases.json").read_text()):
+              for release in page:
+                  tag = release["tag_name"]
+                  if release["draft"] or release["prerelease"] or not re.fullmatch(
+                      r"v\d+\.\d+\.\d+\+mindxl\.[1-9]\d*", tag
+                  ):
+                      continue
+                  for asset in release["assets"]:
+                      name = asset["name"]
+                      if not (name.startswith(f"ok_script-{tag[1:]}-") and name.endswith(".whl")):
+                          continue
+                      if asset["state"] != "uploaded":
+                          continue
+                      digest = asset["digest"]
+                      if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
+                          raise ValueError(f"Missing SHA-256 for {name}")
+                      url = asset["browser_download_url"] + "#" + digest.replace(":", "=")
+                      links.setdefault(tag, []).append(
+                          f'<a href="{html.escape(url)}">{html.escape(name)}</a><br>'
+                      )
+
+          current = os.environ["GITHUB_REF_NAME"]
+          if len(links.get(current, [])) != 5:
+              raise ValueError(f"Expected five published wheels for {current}")
+          index = Path("site/wheels/index.html")
+          index.parent.mkdir(parents=True, exist_ok=True)
+          lines = ['<!doctype html>', '<meta charset="utf-8">', '<title>MindXL ok-script wheels</title>']
+          for wheels in links.values():
+              lines.extend(sorted(wheels))
+          index.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - uses: actions/deploy-pages@v5
+        id: deployment
