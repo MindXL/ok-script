@@ -4,9 +4,27 @@
 
 ## 规划基线
 
-- 开发分支 `feature/child-session-relative-input`，设计提交 `7c5a7d1`，代码基线为 `feature/child-session-stream` 的 `6ffa215`。规划前工作区干净。仅提交本计划，尚未开发、派发代理、构建或实测。
+- 开发分支 `feature/child-session-relative-input`，设计提交 `7c5a7d1`，规划提交 `5f75cd5`，代码基线为 `feature/child-session-stream` 的 `6ffa215`。
 - 推荐主代理使用 GPT-6.3 Astra `xhigh`，负责跨模块契约、整合、实机操作和阶段提交。用户模型池仅启用 GPT-6.3 Astra，运行环境支持表中全部档位。主对话实际配置未切换。表中档位用于该步承办者，有子代理时主代理继续负责整合。
 - 保留两种旧语义。交互层 `move_relative` 继续用 pynput，任务层 `self.move_relative` 继续按客户区比例定位。只在 ChildSession 增加 `move_relative_native(dx, dy, *, no_coalesce=False)`。下游自行确定移动量、灵敏度、反馈时机及游戏验收条件。
+
+## 执行进度
+
+### R1.1～R1.3
+
+R1 已完成离线验收。主代理固定[参数契约](../../ok/child_session/protocol.py)和[共享样本](../../tests/test_child_session_relative_mouse.py)，两个子代理并行编写 [Win32 封装](../../ok/child_session/relative_mouse.py)和[单次调用测试](../../tests/test_child_session_relative_mouse_win32.py)。尚未注册新命令、声明能力或接入普通和绑定入口，这些工作留给 R2。
+
+| 条件 | 封装结果 | `SendInput` 调用次数 |
+|---|---|---:|
+| `dx`、`dy` 超出有符号 32 位范围或类型非 `int`（含布尔值），开关非 `bool`，或请求缺任一字段 | `ValueError`。Python 方法的默认值为 `False`，协议请求需显式携带 `no_coalesce` | 0 |
+| 加载失败或 `before_send` 最终检查拒绝 | 原异常向上传播 | 0 |
+| 合法位移（含双零），返回 1 | 正常返回 `None` | 1 |
+| 返回 0 | `SendInputFailed.winerror` 保留即时错误码，含 0 | 1 |
+| 调用抛异常或返回异常计数 | `InputOutcomeUnknown`，不重试 | 1 |
+
+- Windows 11 x64、CPython 3.12.10。用 MSVC 14.44 和 Windows SDK 10.0.26100.0 分别编译、运行 x86 和 x64 C++ 程序，将清零的 `INPUT` 填入位移和标志。两种架构的 `MOUSEINPUT` 大小、`dwExtraInfo` 偏移、联合体偏移、`INPUT` 大小分别为 `24/20/4/28` 和 `32/24/8/40`。各自的 `(7, -11, True)`、`(-2147483648, 2147483647, False)`、`(0, 0, False)` 均与 Python 封装逐字节吻合。
+- Python 实际进程为 x64，另用固定宽度类型模拟两种布局。加载 `user32` 核对函数声明，所有提交测试使用替身。另用同签名的 x64 测试 DLL 核对传参和线程错误码。每次预置错误码 777，四次调用进入 DLL 时均为 0，分别验证了成功、错误码 0 和 87 的零返回、异常计数 2，均无重试。未运行 x86 Python，未向桌面或子会话发送输入。
+- 仓库 `.venv` 运行 R1 专项 83 项全部通过。管理员权限下运行 `tests/test_child_session*.py`，通过 424 项。仅跳过需显式启用的跨会话实测。
 
 ## 阶段与模型分配
 

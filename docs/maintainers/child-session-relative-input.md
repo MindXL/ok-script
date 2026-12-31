@@ -1,6 +1,6 @@
 # ChildSession 原生相对鼠标输入
 
-状态为设计提案。基线为 `feature/child-session-stream` 的 `6ffa215`，开发分支为 `feature/child-session-relative-input`。本次提交只记录方案，以下新增接口、协议和验收均待实现。背景见 [ChildSession 设计](child-session-plan.md)和[决策帧输入](child-session-stream.md#绑定决策帧)。
+设计基线为 `feature/child-session-stream` 的 `6ffa215`，开发分支为 `feature/child-session-relative-input`。参数校验与 Win32 封装已完成 [R1 离线验收](child-session-relative-input-execution-plan.md#执行进度)，下方示例中的调用入口和协议接入待 R2 实现。背景见 [ChildSession 设计](child-session-plan.md)和[决策帧输入](child-session-stream.md#绑定决策帧)。
 
 ## 1. 接口与兼容性
 

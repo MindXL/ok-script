@@ -35,6 +35,24 @@ class InputOutcomeUnknown(AgentError):
     """Input may already have taken effect. Never retry it automatically."""
 
 
+def validate_relative_mouse(dx: int, dy: int, no_coalesce: bool) -> None:
+    """Check before serialization or ctypes can coerce an invalid value."""
+    for name, value in (('dx', dx), ('dy', dy)):
+        if type(value) is not int or not -(1 << 31) <= value < (1 << 31):
+            raise ValueError(f'{name} must be a signed 32-bit integer')
+    if type(no_coalesce) is not bool:
+        raise ValueError('no_coalesce must be a boolean')
+
+
+def parse_relative_mouse(req: dict) -> tuple[int, int, bool]:
+    """Both wire paths carry all three fields, including the caller's default."""
+    if not isinstance(req, dict):
+        raise ValueError('missing relative mouse parameters')
+    dx, dy, no_coalesce = req.get('dx'), req.get('dy'), req.get('no_coalesce')
+    validate_relative_mouse(dx, dy, no_coalesce)
+    return dx, dy, no_coalesce
+
+
 def stream_request(spec) -> dict:
     """The generation also identifies all four named kernel objects."""
     return dict(generation=spec.generation.hex(), layout=1, capacity=spec.capacity,
