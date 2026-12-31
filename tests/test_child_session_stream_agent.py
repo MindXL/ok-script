@@ -66,6 +66,22 @@ def server(monkeypatch, tmp_path):
         assert not thread.is_alive()
 
 
+@pytest.mark.parametrize('wire', [
+    b'{"cmd":"move_relative_native","dx":1,"dy":-1,"no_coalesce":false}',
+    b'{"cmd":"move_relative_native","dx":1,"dx":2,"dy":-1,"no_coalesce":false}\n',
+    b'{"cmd":"stream_input","action":"move_relative_native","params":{"dx":1,"dx":2}}\n',
+])
+def test_incomplete_or_conflicting_request_never_reaches_input(server, wire):
+    agent, client, *_ = server
+    agent._inputs = Mock()
+    client._connect()
+    client._sock.sendall(wire)
+    client._sock.shutdown(socket.SHUT_WR)
+    assert client._reader.readline() == b''
+    agent._inputs.ordinary.assert_not_called()
+    agent._inputs.bound.assert_not_called()
+
+
 def test_input_status_and_legacy_snapshot_during_empty_wait(server):
     require_global_mapping()
     agent, client, debug, inputs = server

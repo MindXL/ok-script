@@ -21,10 +21,12 @@ PROTOCOL_VERSION = 1
 HOST = '127.0.0.1'
 STREAM_CAPABILITY = 'frame_stream_v1'
 STREAM_INPUT_CAPABILITY = 'frame_stream_input_v1'
+RELATIVE_MOUSE_CAPABILITY = 'relative_mouse_v1'
+RELATIVE_MOUSE_COMMAND = 'move_relative_native'
 STREAM_IDLE_TIMEOUT = 10
 RELEASE_COMMANDS = frozenset({'key_up', 'mouse_up'})
 INPUT_COMMANDS = RELEASE_COMMANDS | {'click', 'mouse_down', 'move', 'move_relative', 'scroll',
-                                    'swipe', 'key_down', 'send_key', 'input_text'}
+                                    'swipe', 'key_down', 'send_key', 'input_text', RELATIVE_MOUSE_COMMAND}
 
 
 class AgentError(Exception):
@@ -160,16 +162,36 @@ def send_message(sock: socket.socket, message: dict, payload: bytes = None) -> N
     sock.sendall(data + payload if payload else data)
 
 
-def read_message(reader):
+def _unique_fields(pairs):
+    # json.loads normally keeps the last value, hiding conflicting input
+    # parameters or an earlier "unknown": true in an acknowledgement.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate message field')
+    return fields
+
+
+def parse_message_line(line: bytes) -> dict:
+    """A partial write followed by EOF must never count as a request or an ack."""
+    if not line.endswith(b'\n'):
+        raise ValueError('incomplete message')
+    try:
+        message = json.loads(line, object_pairs_hook=_unique_fields)
+    except RecursionError as exc:
+        raise ValueError('invalid message nesting') from exc
+    if not isinstance(message, dict):
+        raise ValueError('invalid message')
+    return message
+
+
+def read_message(reader, *, allow_payload=True):
     """Read one reply from a binary file object; returns ``(message, payload)``."""
     line = reader.readline()
     if not line:
         raise ConnectionError('agent closed the connection')
-    message = json.loads(line)
-    if not isinstance(message, dict):
-        raise ValueError('invalid agent reply')
+    message = parse_message_line(line)
     length = message.get('len', 0)
-    if type(length) is not int or length < 0:
+    if type(length) is not int or length < 0 or (length and not allow_payload):
         raise ValueError('invalid agent payload length')
     payload = b''
     while len(payload) < length:

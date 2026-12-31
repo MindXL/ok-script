@@ -10,7 +10,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from ok.child_session.stream import FrameStream, StaleDecision, StreamBusy, StreamStopped
+from ok.child_session.protocol import AgentError, InputOutcomeUnknown
+from ok.child_session.stream import FrameStream, StaleDecision, StreamBusy, StreamError, StreamStopped
 from ok.device.DeviceManager import DeviceManager
 from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
@@ -260,6 +261,34 @@ def test_decision_requires_exact_task_packet_and_valid_capture_age(running, monk
     inputs.send_key_up('a')  # Revocation already owns this release.
     assert client.stream_input.call_count == 2
     assert_empty(executor)
+
+
+@pytest.mark.parametrize('outcome_type', [AgentError, InputOutcomeUnknown])
+def test_failed_teardown_preserves_native_input_outcome(running, monkeypatch, outcome_type):
+    task, executor, client, app = running
+    outcome = outcome_type('input error')
+    close = Mock(side_effect=StreamError('SetEvent failed'))
+    with pytest.raises(outcome_type) as raised, task.capture_stream() as stream:
+        app.publish(2)
+        packet = stream.wait_next(timeout=0)
+        monkeypatch.setattr('ok.task.capture_stream.time.perf_counter_ns', app.slot.clock)
+        client.stream_input.side_effect = outcome
+        executor.scene.reset.side_effect = RuntimeError('scene reset failed')
+        with monkeypatch.context() as patch:
+            patch.setattr(stream._client, 'close', close)
+            stream.input_for(packet, max_age=1).move_relative_native(2, 3)
+    assert raised.value is outcome
+    assert any('SetEvent failed' in note for note in outcome.__notes__)
+    assert any('scene reset failed' in note for note in outcome.__notes__)
+    client.stream_input.assert_called_once()
+    close.assert_called_once()
+    assert_empty(executor)
+
+
+def test_stream_exit_still_reports_teardown_failure_without_input_error(running):
+    task, executor, _, _ = running
+    with pytest.raises(RuntimeError, match='scene reset failed'), task.capture_stream():
+        executor.scene.reset.side_effect = RuntimeError('scene reset failed')
 
 
 def test_decision_rechecks_task_after_waiting_for_input_connection(running, monkeypatch):

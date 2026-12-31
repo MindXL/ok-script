@@ -26,6 +26,29 @@ R1 已完成离线验收。主代理固定[参数契约](../../ok/child_session/
 - Python 实际进程为 x64，另用固定宽度类型模拟两种布局。加载 `user32` 核对函数声明，所有提交测试使用替身。另用同签名的 x64 测试 DLL 核对传参和线程错误码。每次预置错误码 777，四次调用进入 DLL 时均为 0，分别验证了成功、错误码 0 和 87 的零返回、异常计数 2，均无重试。未运行 x86 Python，未向桌面或子会话发送输入。
 - 仓库 `.venv` 运行 R1 专项 83 项全部通过。管理员权限下运行 `tests/test_child_session*.py`，通过 424 项。仅跳过需显式启用的跨会话实测。
 
+### R2.1～R2.4
+
+[主端交互](../../ok/device/interaction_methods/child_session.py)和[决策帧绑定对象](../../ok/task/capture_stream.py)都提供 `move_relative_native(dx, dy, *, no_coalesce=False)`。两端复用 R1 的参数校验。[主端](../../ok/child_session/client.py)以当前输入连接的 `hello` 判断能力。绑定操作还要求 `frame_stream_input_v1`，并在任务复核后确认输入连接仍是预检时的连接。[Agent](../../ok/child_session/stream_input.py)用同一把输入锁串行化普通、绑定和旧输入，在 [Win32 封装](../../ok/child_session/relative_mouse.py)准备好事件后执行最后一次检查。
+
+| 离线验证 | 结果 |
+|---|---|
+| 能力协商 | [主端测试](../../tests/test_child_session_relative_mouse_client.py)模拟支持持续截图和绑定输入的旧 Agent。缺少 `relative_mouse_v1` 时，两条原生调用均在发送动作前失败，旧移动仍可调用。安装包配对留给 R3。 |
+| 消息完整性 | 套接字实测发现，缺少行尾的完整 JSON 或含重复 `ok`、`unknown` 字段的回执可能被误认成功。两端现拒绝不完整的行和重复字段。仅取帧命令允许二进制响应，异常长度在读载荷前拒绝。见[请求测试](../../tests/test_child_session_stream_agent.py)和[回执测试](../../tests/test_child_session_stream_client.py)。 |
+| 输入连接和目标 | [主端测试](../../tests/test_child_session_relative_mouse_client.py)覆盖握手、重连、预检时换连接、两种入口参数和错误传播。[Agent 测试](../../tests/test_child_session_relative_mouse_agent.py)在普通移动排队期间替换 PID、HWND 或前台，均为零次注入。即使前台被同进程的另一个窗口占用，也没有尝试恢复前台。 |
+| 决策帧有效期 | [写线程测试](../../tests/test_child_session_stream_worker.py)复现了最后一次检查停止事件期间到达截止时间、发布记录被覆盖和 Agent 退出。调整校验顺序后，检查完停止事件再核对退出状态、帧记录和截止时间，三种情况均拒绝注入。 |
+| 时序与释放 | [时序测试](../../tests/test_child_session_relative_mouse_timing.py)在首次校验后改变窗口、进程、前台、尺寸、会话编号或 WTS 状态，或令帧过期、覆盖 1,024 条发布记录、停流、换代，均为零次注入。阻塞模拟驱动时，另一连接的旧移动排队，新帧、自动心跳和停流仍可继续。旧代仅释放仍归其持有的按键。 |
+| 回执与异常 | [套接字测试](../../tests/test_child_session_relative_mouse_wire.py)从任务发起两种调用，对照请求、事件和回执。系统返回 0 时明确失败，保留 WinError 0 或 87。系统抛错或返回异常计数、提交后分派失败、写入中断、断连、超时或回执矛盾时，任务收到 `InputOutcomeUnknown`，输入连接关闭。上述注入后故障均只发送和调用一次。 |
+
+协议故障测试发现普通命令注入后发生意外分派异常时会误报明确失败，已与绑定路径统一按结果未知处理。独立复审还发现并复测了以下两项问题。
+
+- 缓存的 HWND 可能已由其他进程复用。现在普通原生移动和流目标校验均比对[发现窗口时记录的 PID](../../ok/child_session/agent_server.py)，不一致时拒绝本次请求。仅凭 HWND 和 PID 无法区分这两个值都相同的窗口重建，最后一次前台检查与系统调用之间仍存在竞争。
+- 清理异常可能覆盖原始输入结果。[任务回归](../../tests/test_child_session_stream_task.py)模拟停流和退出上下文时重置场景同时出错，任务仍获得原始输入异常及清理失败说明。
+
+**R2 已完成离线验收和独立复审。** Windows 11 x64、CPython 3.12.10，使用仓库 `.venv` 和生产 `Global\` 映射。
+
+- 原生移动专项 `tests/test_child_session_relative_mouse*.py` 通过 261 项，其中协议故障与绑定时序合计 31 项。管理员权限下运行 `tests/test_child_session*.py`，通过 615 项。仅跳过需显式启用的跨会话实测。
+- 未向桌面或真实子会话发送输入，安装包与窗口接收验证留给 R3。
+
 ## 阶段与模型分配
 
 各步均推荐 GPT-6.3 Astra。子代理数按步骤计算，峰值为 1 名主代理加 2 名子代理。编号表示依赖和交付范围，具体并发顺序见下节。

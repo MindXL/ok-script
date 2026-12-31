@@ -14,6 +14,16 @@ class StreamPaused(StreamStopped):
     """The task may open a fresh stream after resuming."""
 
 
+def _cleanup_preserving_input_error(cleanup, error):
+    try:
+        cleanup()
+    except Exception as exc:
+        if not isinstance(error, AgentError):
+            raise
+        # A teardown failure must not hide an input outcome or its transport cause.
+        error.add_note(f'Capture stream cleanup failed: {exc!r}')
+
+
 class TaskCaptureStream:
     """Task-facing context. The device owns the client, including its cursor."""
 
@@ -133,8 +143,8 @@ class TaskCaptureStream:
             if owned:
                 executor.reset_scene(check_enabled=False)
 
-    def __exit__(self, *exc):
-        self.finish()
+    def __exit__(self, exc_type, error, traceback):
+        _cleanup_preserving_input_error(self.finish, error)
 
     def _require_active(self):
         self._check_task()
@@ -188,7 +198,7 @@ class TaskCaptureStream:
             except StaleDecision:
                 raise
             except (StreamError, AgentError, TaskDisabledException, FinishedException) as error:
-                self.stop()
+                _cleanup_preserving_input_error(self.stop, error)
                 if not isinstance(error, InputOutcomeUnknown):
                     self._check_task()
                 raise

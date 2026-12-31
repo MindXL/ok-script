@@ -1,6 +1,6 @@
 # ChildSession 原生相对鼠标输入
 
-设计基线为 `feature/child-session-stream` 的 `6ffa215`，开发分支为 `feature/child-session-relative-input`。参数校验与 Win32 封装已完成 [R1 离线验收](child-session-relative-input-execution-plan.md#执行进度)，下方示例中的调用入口和协议接入待 R2 实现。背景见 [ChildSession 设计](child-session-plan.md)和[决策帧输入](child-session-stream.md#绑定决策帧)。
+设计基线为 `feature/child-session-stream` 的 `6ffa215`，开发分支为 `feature/child-session-relative-input`。Win32 封装、普通入口和决策帧绑定入口已接通。[R1、R2 离线验收](child-session-relative-input-execution-plan.md#执行进度)使用模拟的系统调用，安装包与真实子会话验证留给 R3。背景见 [ChildSession 设计](child-session-plan.md)和[决策帧输入](child-session-stream.md#绑定决策帧)。
 
 ## 1. 接口与兼容性
 
@@ -39,10 +39,12 @@ bound = dict(cmd="stream_input", action="move_relative_native", params=params,
 |接入位置|约束|
 |---|---|
 |[protocol.py](../../ok/child_session/protocol.py)、[client.py](../../ok/child_session/client.py)|新命令加入 `INPUT_COMMANDS`，使用输入锁及 `_input_once`。在当前输入连接握手后、发送前核验能力。断线重连重新判断。旧主端忽略新增能力。旧 Agent 缺能力时新调用明确失败，保留旧调用，无探测性输入或自动替代。|
-|[agent_server.py](../../ok/child_session/agent_server.py)、[stream_input.py](../../ok/child_session/stream_input.py)|普通和绑定路径共用参数解析、`AgentInputs._lock` 和同一个 Agent 输入对象。普通路径核验目标 HWND、PID 和前台，排队时目标改变则拒绝。保持旧命令的前台恢复策略不变。|
+|[agent_server.py](../../ok/child_session/agent_server.py)、[stream_input.py](../../ok/child_session/stream_input.py)|普通和绑定路径共用参数解析、`AgentInputs._lock` 和同一个 Agent 输入对象。普通原生移动在排队前记录 HWND 和 PID，提交前复核二者并要求前台恰为该 HWND。同进程的其他窗口也会被拒绝。两条原生路径均不抢前台，旧命令的前台恢复策略不变。|
 |[任务上下文](../../ok/task/capture_stream.py)与[写线程](../../ok/child_session/stream_worker.py)|绑定路径还需 `frame_stream_input_v1`。沿用主端任务与设备配对、连接、会话、窗口、前台、截止时间检查。Agent 取得输入锁后和实际注入前通过 guard 核查代、已发布序号和时间、有效期、目标身份、尺寸及会话，失焦不抢回。|
 
-不持有帧互斥锁执行输入，不改变 WGC 线程、共享内存布局、取帧游标、控制心跳或按键释放所有权。无独立输入进程、命名管道、第三方依赖或游戏专用逻辑。前台校验与系统注入之间仍有竞争窗口，不能保证事件最终由指定应用消费。
+两条路径都比对发现目标窗口时记录的 HWND 和 PID，拒绝已被另一进程复用的缓存句柄。前台校验与系统注入之间仍有竞争窗口，不能保证事件最终由指定应用消费。
+
+不持有帧互斥锁执行输入，不改变 WGC 线程、共享内存布局、取帧游标、控制心跳或按键释放所有权。无独立输入进程、命名管道、第三方依赖或游戏专用逻辑。
 
 ## 3. Win32 边界和结果
 

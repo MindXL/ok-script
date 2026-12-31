@@ -8,6 +8,7 @@ from ok.device.interaction_methods.keys import get_mouse_button
 
 from . import protocol
 from .agent_input import KEY_MAP, NotInFront
+from .relative_mouse import SendInputFailed
 from .stream import StreamError
 
 
@@ -22,6 +23,8 @@ def _arguments(action, req):
         return req['x'], req['y']
     if action == 'move_relative':
         return req['dx'], req['dy']
+    if action == protocol.RELATIVE_MOUSE_COMMAND:
+        return protocol.parse_relative_mouse(req)
     if action == 'scroll':
         return req.get('x', -1), req.get('y', -1), req['amount']
     if action == 'swipe':
@@ -65,8 +68,8 @@ class _Hold:
 
 
 class _Guard:
-    def __init__(self, worker, decision, held):
-        self.check = partial(worker.check_input, *decision)
+    def __init__(self, check, held):
+        self.check = check
         self.submitted = False
         self.pending = None
         self._held = held
@@ -87,11 +90,62 @@ class AgentInputs:
             return self.agent.input.bring_to_front(hwnd)
 
     def ordinary(self, hwnd, action, req):
-        args = _arguments(action, req)
+        try:
+            args = _arguments(action, req)
+        except ValueError as exc:
+            return {'error': str(exc)}
+        if action == protocol.RELATIVE_MOUSE_COMMAND:
+            import win32gui
+            # Pin the original target before joining the input queue. A newly
+            # discovered game window or even a same-process dialog is unsafe.
+            device = self.agent.input
+            pid = device._pid(hwnd)
+            if not pid:
+                return {'error': 'game window process not found'}
+            if not self.agent.window.matches_cached_target(hwnd, pid):
+                return {'error': 'game window process changed'}
+
+            def check():
+                if (self.agent.window.hwnd != hwnd or device._pid(hwnd) != pid
+                        or win32gui.GetForegroundWindow() != hwnd):
+                    raise NotInFront('relative mouse target changed or lost focus')
+
+            with self._lock:
+                return self._guarded(_Guard(check, self._held), hwnd, action, args)
+
         with self._lock:
             getattr(self.agent.input, action)(hwnd, *args)
             # A legacy press or release supersedes any stream's claim.
             self._held.pop(_button(action, req.get('key', 'left')), None)
+            return {'ok': True}
+
+    def _guarded(self, guard, hwnd, action, args):
+        """The caller owns the input lock and any stream hold bookkeeping."""
+        device = self.agent.input
+        native = action == protocol.RELATIVE_MOUSE_COMMAND
+        try:
+            device.guard = guard
+            getattr(device, action)(hwnd, *args)
+        except StreamError as exc:
+            reason = str(exc) or 'stream input blocked'
+        except NotInFront as exc:
+            reason = (str(exc) or 'relative mouse input blocked') if native else 'stream input blocked'
+        except Exception as exc:
+            if native and isinstance(exc, SendInputFailed):
+                # The guard ran, but SendInput explicitly inserted zero events.
+                return {'error': str(exc)}
+            if native and isinstance(exc, protocol.InputOutcomeUnknown):
+                return {'unknown': True, 'error': str(exc) or 'input outcome unknown'}
+            # The driver may have acted before raising. Never put arbitrary
+            # driver exception text (possibly input data) on the wire.
+            reason = 'relative mouse input failed' if native else 'stream input failed'
+        else:
+            return {'ok': True}
+        finally:
+            device.guard = None
+        if guard.submitted:
+            return {'unknown': True, 'error': reason}
+        return {'error': reason}
 
     def bound(self, req, connection):
         action, params = req.get('action'), req.get('params')
@@ -128,39 +182,24 @@ class AgentInputs:
             for previous, hold in list(self._held.items()):
                 if hold.worker is not worker and not self._release(previous, hold):
                     return {'error': 'previous stream input release failed'}
-            guard = _Guard(worker, decision, self._held)
-            device = self.agent.input
+            guard = _Guard(partial(worker.check_input, *decision), self._held)
             try:
                 guard.check()
             except StreamError as exc:
-                return {'error': str(exc)}
-            try:
-                device.guard = guard
-                getattr(device, action)(spec.hwnd, *args)
-            except (StreamError, NotInFront) as exc:
-                reason = str(exc) if isinstance(exc, StreamError) else 'stream input blocked'
-                if not guard.submitted:
-                    return {'error': reason}
-            except Exception:
-                # The driver may have acted before raising. Do not put its
-                # exception text (possibly input data) on the wire.
-                reason = 'stream input failed'
-                if not guard.submitted:
-                    return {'error': reason}
-            else:
+                return {'error': str(exc) or 'stream input blocked'}
+            reply = self._guarded(guard, spec.hwnd, action, args)
+            if reply.get('ok'):
                 if action in ('key_down', 'mouse_down'):
                     release = 'key_up' if action == 'key_down' else 'mouse_up'
                     self._held[button] = _Hold(worker, connection, release, key)
                 else:
                     self._held.pop(button, None)
-                return {'ok': True}
-            finally:
-                device.guard = None
-            if guard.pending:
-                up, key = guard.pending
-                self._held[_button(up, key)] = _Hold(worker, connection, up, key)
-            self._cleanup(worker, None)
-            return {'unknown': True, 'error': reason}
+            elif reply.get('unknown'):
+                if guard.pending:
+                    up, key = guard.pending
+                    self._held[_button(up, key)] = _Hold(worker, connection, up, key)
+                self._cleanup(worker, None)
+            return reply
 
     def _release(self, button, hold):
         try:

@@ -20,6 +20,12 @@ STREAM_CALL_TIMEOUT = 3
 HEARTBEAT_INTERVAL = protocol.STREAM_IDLE_TIMEOUT / 4
 
 
+def _relative_mouse_params(params):
+    # Snapshot the validated values before a handshake or preflight can block.
+    dx, dy, no_coalesce = protocol.parse_relative_mouse(params)
+    return dict(dx=dx, dy=dy, no_coalesce=no_coalesce)
+
+
 class AgentClient:
     """Thread-safe connection to the agent of one project. Reconnects on demand."""
 
@@ -82,16 +88,37 @@ class AgentClient:
 
     def _exchange(self, cmd, **kwargs):
         protocol.send_message(self._sock, dict(kwargs, cmd=cmd))
-        return protocol.read_message(self._reader)
+        return protocol.read_message(self._reader, allow_payload=cmd in ('frame', 'stream_recover_frame'))
+
+    def _require_input_support(self, action, *, bound):
+        # Only the hello on this input socket authorizes actions, even if the
+        # stream's control socket or an earlier connection advertised more.
+        capabilities = self._hello.get('capabilities')
+        if not isinstance(capabilities, list):
+            capabilities = ()
+        if bound and protocol.STREAM_INPUT_CAPABILITY not in capabilities:
+            raise AgentError('agent does not support decision-bound input')
+        if action == protocol.RELATIVE_MOUSE_COMMAND and (
+                self._hello.get('ok') is not True or protocol.RELATIVE_MOUSE_CAPABILITY not in capabilities):
+            raise AgentError(f'agent does not support {protocol.RELATIVE_MOUSE_CAPABILITY}')
 
     def request(self, cmd: str, **kwargs):
         """Send one command; returns ``(reply, payload)``. Raises AgentError."""
         with self._lock:
             if cmd in protocol.INPUT_COMMANDS or cmd in ('front', 'stream_input'):
+                bound = cmd == 'stream_input'
+                action = kwargs.get('action') if bound else cmd
+                if action == protocol.RELATIVE_MOUSE_COMMAND:
+                    if bound:
+                        kwargs['params'] = _relative_mouse_params(kwargs.get('params'))
+                    else:
+                        kwargs = _relative_mouse_params(kwargs)
                 try:
                     self._connect()
                 except (OSError, ValueError) as exc:
                     raise AgentError('child-session input handshake failed') from exc
+                if action == protocol.RELATIVE_MOUSE_COMMAND:
+                    self._require_input_support(action, bound=bound)
                 return self._input_once(cmd, **kwargs)
             for attempt in (1, 2):
                 try:
@@ -138,6 +165,8 @@ class AgentClient:
         release = action in protocol.RELEASE_COMMANDS
         if action not in protocol.INPUT_COMMANDS:
             raise ValueError('invalid stream input command')
+        if action == protocol.RELATIVE_MOUSE_COMMAND:
+            params = _relative_mouse_params(params)
         spec = stream.spec
         if packet.spec != spec:
             raise StaleDecision('decision frame belongs to a different stream')
@@ -147,10 +176,10 @@ class AgentClient:
                 self._connect()
                 if (self._agent != stream._control._agent or self._hello.get('session') != spec.session_id):
                     raise StreamStopped('child-session agent changed')
-                if protocol.STREAM_INPUT_CAPABILITY not in (self._hello.get('capabilities') or ()):
-                    raise AgentError('agent does not support decision-bound input')
+                self._require_input_support(action, bound=True)
                 if stream._input_socket is not None and stream._input_socket is not self._sock:
                     raise StreamStopped('stream input connection changed')
+                input_socket = self._sock
                 if not release:
                     # ChildSessionWindow.info() can be cached for a second.
                     window, _ = self._exchange('window_info')
@@ -165,6 +194,8 @@ class AgentClient:
             # The task may have been paused or replaced while queued on this
             # connection or during the target query. Never hold a frame mutex.
             check_current()
+            if self._sock is not input_socket:
+                raise StreamStopped('stream input connection changed')
             if not release and not packet.capture_ns <= time.perf_counter_ns() < expires_ns:
                 raise StaleDecision('decision frame expired')
             stream._input_socket = self._sock
