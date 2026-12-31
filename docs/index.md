@@ -74,11 +74,13 @@ hide:
 
 === "安装环境"
 
-    > 在当前项目中安装 ok-script 并配置运行环境。先读取 https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md ，按照其中的安装技能操作，保留项目现有的依赖约束。
+    > 在当前项目中安装 ok-script 并配置运行环境。先读取 https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md ，按照其中的安装技能操作，保留项目已有的安装来源和依赖约束。新项目默认使用 MindXL 最新正式版。
 
 [编程代理提示词](agent-prompts.md)提供了查询 API、开发任务和维护已有任务的完整示例。
 
 ## 三步连接
+
+下面的安装命令使用官方 PyPI 包。使用 MindXL 版本时，按[安装指南](agent-setup.md)配置 Wheel 索引和完整版本号，改用项目的依赖文件安装。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install "ok-script[default]"

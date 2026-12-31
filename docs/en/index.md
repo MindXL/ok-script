@@ -74,11 +74,13 @@ The agent edits files and reads logs with its own tools. MCP gives it the runnin
 
 === "Set up the environment"
 
-    > Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md and follow its setup skills. Preserve this project's existing dependency constraints.
+    > Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md and follow its setup skills. Preserve this project's existing sources and dependency constraints. For a new project, use the latest stable MindXL release.
 
 More examples, including API-only discovery, are in [agent prompts](agent-prompts.md).
 
 ## Connect in three steps
+
+The install command below uses upstream PyPI. For MindXL, follow the [setup guide](../agent-setup.md) and install from the project's requirements with the Wheel index and full version pin.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install "ok-script[default]"

@@ -42,7 +42,7 @@ Through MCP, the agent captured and read the board, wrote a task with constraint
 
 For a new environment:
 
-> Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md and follow its setup skills. Preserve this project's existing dependency constraints.
+> Install ok-script and set up this project's environment. First read https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md and follow its setup skills. Preserve this project's existing sources and dependency constraints. For a new project, use the latest stable MindXL release.
 
 The [agent setup guide](docs/agent-setup.md) includes a small instruction for your project's `AGENTS.md` so future setup requests use these instructions. It works before installation or MCP startup.
 

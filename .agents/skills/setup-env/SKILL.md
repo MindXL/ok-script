@@ -16,14 +16,27 @@ Use this skill for requests such as "install ok-script and set up its environmen
 - Prefer the application's requirements or lockfile and preserve its chosen ok-script version. Select `default` for the normal vision/capture stack, `qt` for the desktop GUI, `adb` for Android targets, and `ocr` when required. A GUI application tested through MCP normally needs `default` and `qt`. MCP is a required dependency starting in ok-script 2.0.17; older pinned releases may still need their `mcp` extra. Install application test dependencies only when its tests need them.
 - OpenCV is deliberately separate from these profiles. Inspect the installed `opencv-*` packages and choose exactly one compatible variant. Reuse the project's existing choice when suitable; do not install multiple variants that all provide `cv2`.
 
-For an installed release, select the extras actually needed, for example:
+## Select the package source
+
+Preserve the project's package source and constraints when repairing or extending an environment. Check the manifest, lockfile, installed version and source links first. Keep existing upstream PyPI, local Wheel and editable installations unless a migration is requested. For a project with a complete `requirements.txt`, run the following from the application root.
 
 ```powershell
 $projectPy = (Resolve-Path .\.venv\Scripts\python.exe).Path
-& $projectPy -m pip install 'ok-script[default,qt]'
+& $projectPy -m pip install -r requirements.txt
 ```
 
-Run this from the application's root. Install the chosen OpenCV variant separately if it is absent.
+For a new project using this fork, use the requested MindXL release or find the latest stable MindXL build in [MindXL Releases](https://github.com/MindXL/ok-script/releases). Skip drafts and prereleases. Match tags of the form `vX.Y.Z+mindxl.N` and compare the numeric components, including the final build number. Remove only the leading `v` to obtain the package version. Never guess a version from the upstream PyPI listing.
+
+Record both lines below in the project's requirements, replacing `<version>` with the full selected version including `+mindxl.N`. Adjust extras to the application. For other package managers, preserve the equivalent source and exact pin in their native configuration.
+
+```text
+--find-links https://mindxl.github.io/ok-script/wheels/
+ok-script[default,qt]==<version>
+```
+
+Install from the updated manifest. On Windows x64, pip selects the matching native Wheel for CPython 3.11–3.14. If native capture is required, verify a matching Windows Wheel exists for the interpreter before installing. If the index is unavailable, use the matching Wheel from the same GitHub Release and verify its SHA-256 against the release asset. If the requested build is unavailable, report the blocker. Do not silently switch versions, substitute upstream PyPI or accept a portable fallback for a required native backend.
+
+Install the chosen OpenCV variant separately if it is absent.
 
 The `qt` extra installs `ok-pyside-minimal`, which provides the `PySide6` package with only QtCore, QtGui, QtWidgets and QtSvg. Do not also install `PySide6`, `PySide6-Essentials` or `PySide6-Addons` in the same environment: they write the same `PySide6` folder. If an older environment has them (for example from PySide6-Fluent-Widgets), uninstall them or recreate the environment before installing the `qt` extra.
 
@@ -31,11 +44,18 @@ Record the selected ok-script version or constraint, extras, and OpenCV variant 
 
 If the application intentionally uses an existing editable library installation or `ok` source link, preserve that arrangement and install its required dependencies in the application's environment. A source link alone does not install dependencies. Modify the application's tasks and configuration; library source changes are outside this skill's scope.
 
-Use the normal package index first. If downloads stall, a reachable alternate index can be supplied to the individual pip command; do not change persistent pip configuration as a side effect of setup.
+Use the normal package index for ordinary dependencies. If downloads stall, a reachable alternate index can be supplied to the individual pip command. Preserve the MindXL source and leave persistent pip configuration unchanged.
 
 ## Verify the environment
 
 Run `& $projectPy -m pip check`. Smoke-test `import ok, cv2, mcp` and the selected optional stacks, and verify `ok.__file__` resolves to the intended checkout or installed package. For Qt, check `from PySide6 import QtCore, QtSvg` and `import ok.ui.qt.kit`.
+
+For a MindXL Wheel, compare the installed version with the full selected pin. On supported Windows x64 interpreters, check that the native module loads from the installed package's `ok/_bin/` directory. Run these checks outside any source checkout.
+
+```powershell
+& $projectPy -I -c "from importlib.metadata import version; print(version('ok-script'))"
+& $projectPy -I -c "from ok import _native; print(_native.native.__file__)"
+```
 
 If the application already has a launcher, run it with its environment to catch runtime imports that dependency metadata alone cannot verify. Compile changed application scripts and run its existing tests when relevant.
 

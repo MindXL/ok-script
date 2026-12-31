@@ -42,7 +42,7 @@ ok-script 支持 Windows 应用和游戏、安卓模拟器及 ADB 设备，提�
 
 首次安装环境：
 
-> 在当前项目中安装 ok-script 并配置运行环境。先读取 https://raw.githubusercontent.com/ok-oldking/ok-script/master/docs/agent-setup.md ，按照其中的安装技能操作，保留项目现有的依赖约束。
+> 在当前项目中安装 ok-script 并配置运行环境。先读取 https://raw.githubusercontent.com/MindXL/ok-script/master/docs/agent-setup.md ，按照其中的安装技能操作，保留项目已有的安装来源和依赖约束。新项目默认使用 MindXL 最新正式版。
 
 [代理安装指南（英文）](docs/agent-setup.md)提供可添加到应用项目 `AGENTS.md` 的简短指令，让后续安装请求也能找到这些技能，无需先安装包或启动 MCP。
 
