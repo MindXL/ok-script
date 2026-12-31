@@ -10,6 +10,8 @@
 
 ## 执行进度
 
+R1～R5 已完成。[下游调用指南](../en/child-session.md#native-relative-mouse-input)说明何时选用两种入口。[R5 交付报告](child-session-relative-input-r5.md)汇总离线回归、安装包检查、跨会话证据和未验证项。下方分配表保留规划时状态。
+
 ### R1.1～R1.3
 
 R1 已完成离线验收。主代理固定[参数契约](../../ok/child_session/protocol.py)和[共享样本](../../tests/test_child_session_relative_mouse.py)，两个子代理并行编写 [Win32 封装](../../ok/child_session/relative_mouse.py)和[单次调用测试](../../tests/test_child_session_relative_mouse_win32.py)。尚未注册新命令、声明能力或接入普通和绑定入口，这些工作留给 R2。
@@ -98,6 +100,12 @@ $run = Join-Path $env:TEMP "r3-$(New-Guid)"
 旧移动普通串行第 3 轮有一次成功回执后位置未按请求变化，该轮结束时向下偏 5 像素，原因未确定。两种原生移动的 4,240 条正式相对消息与请求序列一致。截图对照 3,200 个区间均有画面变化，发布跳号、读取超时均为 0。各输入组相对同路径无输入基线的最大降幅约 0.014 FPS。结果仅适用于本次测试窗口及负载。
 
 **离线回归。** 仓库虚拟环境中，[R4 新增测试](../../tests/test_child_session_relative_metrics.py)与已有窗口和基准测试合计 97 项通过。普通权限全库 1,910 项通过、70 项跳过，其中 64 项因全局映射权限不足，另有 6 项需显式启用或实时窗口。经 UAC 提权后，`tests/test_child_session*.py` 通过 693 项，仅跳过需单独启用的跨会话测试。以上均与 R4 实测分开统计。
+
+### R5.1～R5.2
+
+2026-12-31，R5.1 更新下游指南、开发与测试 skill 和持续截图参考。R5.2 从隔离安装包读取更新后的 skill，用实际任务接口和模拟设备运行普通移动、决策帧绑定移动及原有点击示例。16 个场景全部通过。原有两种 `move_relative` 语义、默认配置和运行时代码保持不变。
+
+仓库全量回归通过 1,910 项、跳过 70 项。UAC 提权后 ChildSession 通过 693 项，覆盖全部 64 个因映射权限跳过的用例，仅跳过需显式启用的跨会话测试。安装包专项通过 393 项。R3、R4 分别回放 10 组和 86 组，结果与封存记录一致。详见[R5 交付报告](child-session-relative-input-r5.md)。
 
 ## 阶段与模型分配
 

@@ -47,6 +47,12 @@ Prefer visual geometry, color classification, and template matching for regular 
 
 Use on-demand `self.next_frame()` for ordinary tasks. For continuous observation such as combat, camera feedback, or tracking in a Windows ChildSession, read [ChildSession streaming](references/child-session-stream.md) before using `self.capture_stream()`. It covers fresh frames, input tied to a decision frame, and recovery after interruption. Keep ChildSession capture and input paired even when testing background interaction.
 
+## Choose a ChildSession mouse move
+
+- Use `self.move_relative(x, y)` for a position expressed as fractions of the client area. The interaction's `move_relative(dx, dy)` uses pynput.
+- For a Windows relative mouse event, use `self.executor.interaction.move_relative_native(dx, dy)` with signed 32-bit Python integers. For a stream decision, call it on `stream.input_for(packet, max_age=max_age)` instead. Follow [native relative input](references/child-session-stream.md#native-relative-input) for units, flags and feedback.
+- Keep the exact target window foreground in the child session. Both paths require `relative_mouse_v1`, and bound input also needs `frame_stream_input_v1`. On missing support or refusal, stop and check the cause. Never replay a move after `InputOutcomeUnknown` or fall back to a different input method. Verify the application's response on fresh frames.
+
 ## Run, observe, modify
 
 1. Establish working capture and each required input action on the real target. For desktop background interaction, prioritize PostMessage and verify actual effects. A successful API call does not establish that the target reacted. For Windows input access-denied errors, ineffective gestures, or a foreground fallback, read [Windows input validation](references/windows-input.md) before changing input modes.
