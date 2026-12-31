@@ -9,6 +9,8 @@ to change the response counter and redraw once. Stop with {"id": 3, "stop": true
 The controller can import decode() without importing Win32 or the framework.
 Pass --mouse to log foreground WM_INPUT and WM_MOUSEMOVE to mouse.jsonl.
 Each target.json mouse.count identifies the flushed prefix of that journal.
+Mouse runs also save one QPC timestamp per successful numbered presentation
+in draws.json at exit, so short bursts can use the actual drawing interval.
 """
 
 import argparse
@@ -117,7 +119,18 @@ def _publish(directory, status):
             time.sleep(.002)
 
 
-def _run(directory, window, mouse_output=None):
+def _pointer_settings(user):
+    mouse = (ctypes.c_int * 3)()
+    speed = ctypes.c_int()
+    clip = (ctypes.c_int * 4)()
+    if not (user.SystemParametersInfoW(3, 0, mouse, 0)  # SPI_GETMOUSE
+            and user.SystemParametersInfoW(0x70, 0, ctypes.byref(speed), 0)  # SPI_GETMOUSESPEED
+            and user.GetClipCursor(clip)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return dict(mouse=list(mouse), speed=speed.value, clip=list(clip))
+
+
+def _run(directory, window, mouse_output=None, presentations=None):
     window.mouse = _MouseLog(window, mouse_output) if mouse_output is not None else None
     settings = _Settings()
     draws = inputs = 0
@@ -155,6 +168,8 @@ def _run(directory, window, mouse_output=None):
                     pending = not window.present(pixels)
                     if not pending:
                         draws += 1
+                        if presentations is not None:
+                            presentations.append(time.perf_counter_ns())
                     if inputs == window.inputs:
                         break
             elif window.repaint:
@@ -163,6 +178,8 @@ def _run(directory, window, mouse_output=None):
             status = asdict(settings)
             if window.mouse:
                 status['mouse'] = window.mouse.status(window)
+                if presentations is not None:
+                    status['mouse']['pointer'] = _pointer_settings(window.user)
             _publish(directory, dict(**status, pid=os.getpid(), hwnd=window.hwnd, sampled_ns=time.perf_counter_ns(),
                                      foreground=window.foreground(), inputs=inputs, draws=draws))
             next_status = now + .15
@@ -422,7 +439,10 @@ def main():
         fine_timer = timer.timeBeginPeriod(1) == 0
         try:
             with (directory / 'mouse.jsonl').open('x', encoding='utf-8') if args.mouse else nullcontext() as output:
-                _run(directory, window, output)
+                presentations = [] if args.mouse else None
+                _run(directory, window, output, presentations)
+                if args.mouse:
+                    (directory / 'draws.json').write_text(json.dumps(presentations), encoding='utf-8')
         finally:
             if fine_timer:
                 timer.timeEndPeriod(1)

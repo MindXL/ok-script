@@ -262,6 +262,7 @@ def _guard_mouse(agent, focused):
 
     info = agent.window_info
     before = agent.input._before
+    positions = []
 
     def window_info():
         data = info()
@@ -279,10 +280,15 @@ def _guard_mouse(agent, focused):
         _, _, w, h = win32gui.GetClientRect(hwnd)
         if not (64 <= x < w - 64 and 64 <= y < h - 64):
             raise NotInFront('mouse too close to test window edge')
+        if point is None:
+            # Reuse the safety check's coordinates. No additional round trip
+            # or file write in the input interval. Exclude absolute setup.
+            positions.append((time.perf_counter_ns(), x, y))
         before(hwnd, point, down=down)
 
     agent.window_info = window_info
     agent.input._before = checked
+    return positions
 
 
 def _agent(folder, child, pid, hwnd, mouse=0):
@@ -309,10 +315,13 @@ def _agent(folder, child, pid, hwnd, mouse=0):
 
     agent.input.bring_to_front = focused
     require(focused(agent.window.hwnd), 'test target is not in front')
-    if mouse:
-        _guard_mouse(agent, focused)
+    positions = _guard_mouse(agent, focused) if mouse else None
     protocol.write_json(folder / 'build.json', installed())
-    agent.serve()  # No sign-in hooks, app cleanup or dialog dismissal.
+    try:
+        agent.serve()  # No sign-in hooks, app cleanup or dialog dismissal.
+    finally:
+        if mouse:
+            protocol.write_json(folder / 'positions.json', positions)
 
 
 def _probe(folder, legacy):
