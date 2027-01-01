@@ -13,6 +13,7 @@ if sys.platform != 'win32':
     pytest.skip('Windows agent admission requires Win32 process tokens and file locks', allow_module_level=True)
 
 from ok.child_session import agent_server, host, protocol, recovery, win_api
+from ok.child_session.agent_input import Input as AgentInput
 from ok.child_session.client import AgentClient
 from ok.child_session.protocol import AgentError
 from ok.child_session.stream import FramePacket, FrameStream, StreamSpec
@@ -523,6 +524,22 @@ def test_pending_release_is_busy_even_before_it_takes_the_input_lock(pair, monke
     finally:
         resume.set()
         pair.join(cleanup)
+    pair.retire()
+
+
+def test_failed_press_keeps_agent_busy_until_release(pair):
+    driver = pair.agent.input = AgentInput.__new__(AgentInput)
+    driver._front = Mock()
+    driver._button = Mock(return_value='left')
+    driver.mouse = Mock()
+    driver.mouse.press.side_effect = OSError('driver failed after press')
+    reply, _ = pair.agent.handle('click', {})
+    assert reply.get('unknown') is True
+    with pytest.raises(recovery.AgentBusy):
+        pair.retire()
+    pair.join()
+    assert pair.agent.handle('mouse_up', {})[0]['ok']
+    driver.mouse.release.assert_called_once_with('left')
     pair.retire()
 
 
