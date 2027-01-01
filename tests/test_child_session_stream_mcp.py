@@ -238,6 +238,37 @@ with self.capture_stream(first_frame_timeout=10) as stream:
     assert dev.executor.exclusive_owner is None
 
 
+def test_session_invalidation_wakes_mcp_reader_and_clears_snapshots(child_task):
+    require_global_mapping()
+    from ok.device.DeviceManager import DeviceManager
+
+    dev, agent = child_task
+    executor = dev.executor
+    manager = DeviceManager.__new__(DeviceManager)
+    manager.capture_method, manager.interaction = executor.method, executor.interaction
+    manager._child_session_client = manager.capture_method.client
+    manager.executor = executor
+    executor.device_manager = manager
+    dev.app.publish(1)
+    run = dev.runner.run_code("""
+with self.capture_stream() as stream:
+    self._app.publish(2)
+    assert stream.wait_next(timeout=2).seq == 2
+    self._app.started.set()
+    stream.wait_next(timeout=10)
+""")
+    assert dev.app.started.wait(2)
+    assert executor.get_frame_snapshot() is not None
+    manager.invalidate_child_session()
+    assert executor.get_frame_snapshot() is None
+    result = wait_run(dev.runner, run['run_id'])
+    assert result['state'] == 'failed' and 'StreamStopped' in result['error'], result
+    assert executor.exclusive_owner is None
+    agent._worker.thread.join(2)
+    assert not agent._worker.thread.is_alive()
+    assert manager.child_session_client().call('ping')['ok']
+
+
 def test_leaked_stream_is_revoked_before_failed_task_cleanup(child_task):
     require_global_mapping()
     dev, agent = child_task

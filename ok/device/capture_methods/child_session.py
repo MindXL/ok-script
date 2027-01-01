@@ -48,17 +48,30 @@ class ChildSessionWindow:
         self.title = None
         self._info = {}
         self._info_time = 0
+        self._info_connection = None
+        self._generation = 0
         self._lock = threading.Lock()
+
+    def invalidate(self):
+        # A status request may still own the lock on a background thread.
+        self._generation += 1
+        self._info_time = 0
 
     def info(self, refresh=False) -> dict:
         with self._lock:
-            if refresh or time.monotonic() - self._info_time > INFO_TTL:
+            generation = self._generation
+            if (refresh or getattr(self.client, 'connection_id', None) is not self._info_connection
+                    or time.monotonic() - self._info_time > INFO_TTL):
                 try:
                     self._info = self.client.call('window_info')
                 except AgentError as e:
                     logger.debug(f'child session window_info failed: {e}')
                     self._info = {}
+                self._info_connection = getattr(self.client, 'connection_id', None)
                 self._info_time = time.monotonic()
+                if generation != self._generation:
+                    self._info_time = 0
+                    return {}
             return self._info
 
     def do_update_window_size(self):
@@ -188,7 +201,7 @@ class ChildSessionCaptureMethod(BaseCaptureMethod):
                     stream.close()
             raise
 
-    def _invalidate(self, owner, *, close=False):
+    def _invalidate(self, owner, *, close=False, abort=False):
         # Keep the reservation until close returns. The client's own callback
         # can run synchronously during close or arrive later on a heartbeat.
         with self._stream_lock:
@@ -202,7 +215,10 @@ class ChildSessionCaptureMethod(BaseCaptureMethod):
                 owner.on_invalidated()
             finally:
                 if close and owner.stream is not None:
-                    owner.stream.close()
+                    if abort and isinstance(owner.stream, StreamClient):
+                        owner.stream.abort()
+                    else:
+                        owner.stream.close()
         finally:
             with self._stream_lock:
                 self._stream_owner = None
@@ -213,6 +229,14 @@ class ChildSessionCaptureMethod(BaseCaptureMethod):
             if owner is None or stream is None or owner.stream is not stream:
                 return
         self._invalidate(owner, close=True)
+
+    def invalidate_session(self):
+        """Revoke the current owner but allow a fresh stream after reconnect."""
+        self.hwnd_window.invalidate()
+        with self._stream_lock:
+            owner = self._stream_owner
+        if owner is not None:
+            self._invalidate(owner, close=True, abort=True)
 
     def update_stream_size(self, stream, image):
         stream.check_running()

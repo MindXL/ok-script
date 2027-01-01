@@ -71,6 +71,7 @@ class TaskExecutor:
     _capture_stream = None
     _capture_run = 0
     _frame_epoch = 0
+    _frame_from_recovery = False
     _frame: object
     paused: bool
     pause_start: float
@@ -315,18 +316,36 @@ class TaskExecutor:
 
     def _clear_frame_cache_locked(self):
         self._frame_epoch += 1
+        self._frame_from_recovery = False
         self._frame = self._last_frame = self._frame_snapshot = None
         self._last_frame_time = 0
+
+    def invalidate_child_capture(self, capture):
+        """Expire cached, deferred and recovery frames from the departing device."""
+        with self.lock:
+            job = self.current_job
+            if job is not None and job.capture is not None and job.capture is not capture:
+                return
+            self._capture_run += 1
+            self._clear_frame_cache_locked()
 
     def _cancel_capture_stream(self, *, task=None, job=None, paused=False):
         stream = self._capture_stream
         if stream is not None and (task is None or stream.task is task) and (job is None or stream.job is job):
             stream.stop(paused=paused)
+        elif paused and stream is None and isinstance(self.interaction, ChildSessionInteraction):
+            # A context outside its with block can still request recovery.
+            self.invalidate_child_capture(self.method)
 
     def _finish_capture_stream(self):
         """Expire deferred contexts too, even if this execution never entered one."""
-        self._capture_run += 1
-        stream = self._capture_stream
+        with self.lock:
+            self._capture_run += 1
+            stream = self._capture_stream
+            # Explicit recovery publishes after the stream has detached.
+            # That snapshot still belongs only to the originating run.
+            if self._frame_from_recovery:
+                self._clear_frame_cache_locked()
         if stream is not None:
             stream.finish()
 
@@ -350,6 +369,7 @@ class TaskExecutor:
                 # the snapshot copy no longer invalidates the epoch.
                 check_recovery()
             self._frame = self._last_frame = frame
+            self._frame_from_recovery = check_recovery is not None
             self._last_frame_time = captured_at
             self._frame_snapshot = snapshot
         if self.blur_overlay_processor:

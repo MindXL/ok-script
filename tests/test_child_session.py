@@ -246,6 +246,17 @@ class TestChildSessionInteraction(unittest.TestCase):
 
 
 class TestChildSessionWindow(unittest.TestCase):
+    def test_window_cache_expires_on_connection_change_and_session_loss(self):
+        from ok.device.capture_methods.child_session import ChildSessionWindow
+        client = Mock(connection_id=object())
+        client.call.side_effect = [dict(width=100), dict(width=200), dict(width=300)]
+        window = ChildSessionWindow(client, Mock())
+        self.assertEqual(100, window.width)
+        client.connection_id = object()
+        self.assertEqual(200, window.width)
+        window.invalidate()
+        self.assertEqual(300, window.width)
+
     def test_host_handle_is_zero_and_state_comes_from_agent(self):
         from ok.device.capture_methods.child_session import ChildSessionWindow
         client = FakeClient({'window_info': {'exists': True, 'hwnd': 1234, 'width': 1920, 'height': 1080,
@@ -1000,10 +1011,13 @@ class TestSessionLifetime(unittest.TestCase):
         # Windows gives a user one child session; OK-Manager may be running its own in it.
         manager = TestDeviceManagerChildSession().make_manager()
         manager.hwnd_window = None
+        client = manager._child_session_client = Mock()
         with patch('ok.child_session.win_api.child_session_id', return_value=16), \
                 patch('ok.child_session.win_api.logoff') as logoff:
             manager.close()
         logoff.assert_not_called()
+        client.invalidate_connection.assert_called_once_with()
+        client.try_call.assert_not_called()
 
     def test_close_leaves_sessions_alone_without_config(self):
         manager = TestDeviceManagerChildSession().make_manager(child=False)
@@ -1903,6 +1917,35 @@ class TestAgentClientElevation(unittest.TestCase):
         self.assertEqual(['hello', 'ping'], self.sent_commands())
         self.assertIsNone(self.client.connection_id)
 
+    def test_sign_out_fallback_checks_live_agent_when_logoff_fails_with_known_session(self):
+        self.read.return_value = (dict(ok=True, session=42, elevated=True), None)
+        with patch('ok.child_session.win_api.logoff', return_value=False) as logoff:
+            self.assertTrue(host.sign_out_child_session(self.client))
+        logoff.assert_called_once_with(42, wait=False)
+        self.assertEqual(['hello', 'sign_out'], self.sent_commands())
+
+    def test_invalidation_rejects_inflight_probe_and_requires_new_handshake(self):
+        entered, resume = threading.Event(), threading.Event()
+        reply = dict(ok=True, session=42, elevated=True)
+
+        def read(*args, **kwargs):
+            if self.sent_commands() == ['hello', 'ping']:
+                entered.set()
+                self.assertTrue(resume.wait(3))
+            return reply, None
+
+        self.read.side_effect = read
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.client.try_call, 'ping')
+            try:
+                self.assertTrue(entered.wait(2))
+                self.client.invalidate_connection()
+            finally:
+                resume.set()
+            self.assertIsNone(pending.result(2))
+        self.assertTrue(self.client.call('ping')['ok'])
+        self.assertEqual(['hello', 'ping', 'hello', 'ping'], self.sent_commands())
+
     def test_invalid_handshake_closes_connection_before_business_request(self):
         valid = {'ok': True, 'session': 42, 'elevated': True}
         for reply in (dict(valid, ok=False), dict(valid, session=41), dict(valid, elevated='true'),
@@ -2778,6 +2821,37 @@ class TestChildSessionTabRecovery(unittest.TestCase):
     def test_agent_loss_revokes_the_active_capture_stream(self):
         self.assert_stream_revoked('agent_lost')
 
+    def test_late_status_cannot_disconnect_the_new_agent(self):
+        tab = self.make_tab()
+        tab.view.is_connected = True
+        client = tab.device_manager.child_session_client()
+        client.connection_id = object()
+        old = dict(session=42, agent=dict(session=42, elevated=True, _connection=client.connection_id))
+        tab._apply_status(old)
+        client.connection_id = object()
+        current = dict(session=42, agent=dict(session=42, elevated=True, _connection=client.connection_id))
+        tab._apply_status(current)
+        tab._apply_status(old)
+        self.assertTrue(tab._agent_ready)
+        self.assertIs(tab._status['agent']['_connection'], client.connection_id)
+        tab.device_manager.invalidate_child_session.assert_called_once_with(keep_connection=True)
+
+    def test_connected_retry_rewrites_failed_config_before_launch(self):
+        tab = self.make_tab()
+        tab.view.is_connected = True
+        with patch.object(host, 'sync_agent_config', side_effect=[OSError('write failed'), None]) as sync, \
+                patch.object(tab, '_start_agent_launcher') as launch:
+            tab._set_setting('elevate', True)
+            generation = tab._launch_generation
+            self.assertEqual('write failed', tab._agent_launch_error)
+            launch.assert_not_called()
+            tab._on_start_requested()
+            self.assertEqual(2, sync.call_count)
+            launch.assert_called_once_with()
+            tab._on_agent_launch_failed(tab._launch_generation, 'new failure')
+            tab._apply_status(dict(generation=generation, session=42, agent=dict(session=42, elevated=True)))
+            self.assertEqual('new failure', tab._agent_launch_error)
+
     def test_disconnect_revokes_the_active_capture_stream(self):
         self.assert_stream_revoked('disconnect')
 
@@ -2845,6 +2919,9 @@ class TestChildSessionTabRecovery(unittest.TestCase):
         generation = tab._launch_generation
         guard = tab._startup_guard
         tab.dispose()
+        tab.device_manager.invalidate_child_session.reset_mock()
+        tab._on_disconnected(1)
+        tab.device_manager.invalidate_child_session.assert_not_called()
         tab._apply_status({'generation': generation, 'session': 42, 'agent': {'session': 42, 'elevated': True}})
         tab._on_agent_launch_failed(generation, 'late failure')
         tab._on_agent_timeout()

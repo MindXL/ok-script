@@ -65,12 +65,30 @@ class AgentClient:
         self._reader = None
         self._agent = None
         self._hello = None
+        self._generation = self._socket_generation = 0
         self.connection_id = None
         self.last_error = None
 
     def agent_info(self):
         """The agent's state file (port, pid, session, elevated), or None."""
         return protocol.read_json(protocol.agent_file(self.project_dir))
+
+    def invalidate_connection(self):
+        """Require a fresh handshake without waiting on the GUI thread for a reply."""
+        self._generation += 1
+
+        def close_stale():
+            with self._lock:
+                if self._socket_generation != self._generation:
+                    self.close()
+
+        if self._lock.acquire(blocking=False):
+            try:
+                close_stale()
+            finally:
+                self._lock.release()
+        else:
+            threading.Thread(target=close_stale, name='ChildSessionDisconnect', daemon=True).start()
 
     def close(self):
         with self._lock:
@@ -106,7 +124,8 @@ class AgentClient:
         from ok.child_session import win_api
         hello = self._hello
         session = win_api.child_session_id()
-        if (type(session) is not int or session != identity.session or self._identity() != identity
+        if (self._socket_generation != self._generation
+                or type(session) is not int or session != identity.session or self._identity() != identity
                 or not isinstance(reply, dict) or reply.get('instance') != identity.instance
                 or (identity.instance is not None and ('project' not in reply or 'pid' not in reply))
                 or reply.get('unknown', False) is not False
@@ -130,12 +149,13 @@ class AgentClient:
         if identity is None:
             self.close()
             raise AgentError('child-session agent is not running')
-        if self._sock is not None and self._agent == identity:
+        if self._sock is not None and self._agent == identity and self._socket_generation == self._generation:
             if win_api.child_session_id() != identity.session:
                 self.close()
                 raise AgentNotReady('Windows child session changed')
             return
         self.close()
+        self._socket_generation = self._generation
         try:
             self._sock = socket.create_connection((protocol.HOST, identity.port), timeout=CONNECT_TIMEOUT)
         except OSError as e:
@@ -587,6 +607,16 @@ class StreamClient:
                 self._frames.close()
         finally:
             self._control.close()
+
+    def abort(self):
+        """Revoke locally on session loss, without waiting for stream_stop or a heartbeat."""
+        self._closed.set()
+        try:
+            if self._frames is not None:
+                self._frames.close()
+        finally:
+            self._notify_invalidated()
+            self._control.invalidate_connection()
 
     def close(self):
         # Wake local readers before waiting for a pending status exchange.
