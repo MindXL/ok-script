@@ -104,7 +104,8 @@ a replacement connection. New requests may authenticate again. If a command
 depends on an earlier observation, keep the non-null `client.connection_id`
 and pass it as `expected_connection` to `call()` or `request()`. A connection
 identifier alone cannot establish that the task, target window or frame is
-still current. For capture streams use `stream.input_for(packet, max_age=...)`.
+still current. For capture streams use `stream.input_for(packet, max_age=...)`
+or [authorize a single frame-bound action](#authorize-a-single-frame-bound-action).
 
 The host commits one write after encoding and checking the command, immediately
 before calling `sendall`. Once committed, a command can reach the agent even
@@ -118,6 +119,104 @@ Release ordinary holds in `finally`. A queued release can reconnect to the same
 verified agent. Bound holds are also cleaned up by the agent on disconnect
 or stream termination. Always start a new stream after losing the input
 connection, including before the first decision is submitted.
+
+## Authorize one Windows command
+
+Use `AgentClient.call_once()` when an application must check or consume a
+one-use permit immediately before sending input. Start with a live connection
+and keep its non-null `connection_id` with the observation that informed the
+action. The example assumes the application supplies `permit.consume_if_current`.
+
+```python
+client.call("ping")
+connection = client.connection_id
+if connection is None:
+    raise RuntimeError("Lost the child session")
+info = client.call("window_info", expected_connection=connection)
+if not info.get("foreground") or not info.get("target_pid"):
+    raise RuntimeError("Cannot verify the foreground window")
+window = (info["session"], info["target_pid"], info["hwnd"], info["width"], info["height"])
+
+client.call_once("click", params={"x": 10, "y": 20},
+                 expected_connection=connection, expected_window=window,
+                 before_send=permit.consume_if_current)
+```
+
+The client snapshots scalar parameters before waiting for the connection.
+It never connects or retries on this path. With `expected_window` it first
+requests fresh window information on that connection and checks focus, session,
+target process, handle and client size. Older agents without `target_pid` fail
+this check. The `pid` field identifies the agent. Omitting `expected_window`
+skips this observation, for example when launching an application.
+
+After encoding and verifying the agent and elevation policy, the client calls
+`before_send()` at most once under the connection lock. This optional callback
+must be synchronous and brief. Check cancellation, device ownership and
+observation age here. Consume the application permit atomically and return
+`None` to proceed. Any other result raises `AgentError`. A raised exception
+propagates unchanged. Neither refusal sends the action. Do not wait for I/O,
+acquire a contended lock or call a client from the callback. Nested requests
+on the same thread are rejected.
+
+The client rechecks local connection validity after the callback. Revocation
+can still prevent a write after the permit was consumed. The window can change
+after observation, and the application owns permit reuse across calls.
+An ambiguous input receipt raises `InputOutcomeUnknown`. A lost launch reply
+raises `AgentError` and the application may already have started.
+
+Supported commands are `click`, `mouse_down`, `move`, `move_relative`,
+`move_relative_native`, `scroll`, `swipe`, `key_down`, `send_key`, `input_text`
+and `launch`. Use integer coordinates
+and seconds for timing fields, including `swipe` duration. For `launch`, pass
+`path` and optionally `args` and `cwd` as strings. Keep cleanup independent
+of authorization by calling `client.call("key_up", key=...)` or
+`client.call("mouse_up", key=...)` in a `finally` block.
+
+For `key_down` and `send_key` use a single character, a Windows pynput key
+name, an agent alias such as `lctrl` or a supported mouse side button.
+Absolute coordinates start at zero. With a known client size, both axes must
+fall inside the window. For `click`, `mouse_down` and `scroll`, omit both
+coordinates or pass `(-1, -1)` to use the current pointer. Relative deltas
+and wheel amounts remain signed. Invalid keys or coordinates fail before
+the callback or any window probe.
+
+### Authorize a single frame-bound action
+
+In a MindXL capture stream, use `submit_input()` with the latest packet and
+the input connection that was current when you obtained it. Here the task's
+`plan_move` returns the deltas and an application permit for this decision.
+
+```python
+client = self.executor.interaction.client
+client.call("ping")
+connection = client.connection_id
+if connection is None:
+    raise RuntimeError("Lost the input connection")
+
+with self.capture_stream() as stream:
+    packet = stream.wait_next(timeout=2)
+    if packet is not None:
+        dx, dy, permit = self.plan_move(packet.image)
+        reply = stream.submit_input(
+            packet, "move_relative_native", max_age=0.2,
+            params={"dx": dx, "dy": dy}, expected_connection=connection,
+            before_send=permit.consume_if_current,
+        )
+```
+
+The stream builds the decision fields and checks the target, task, device,
+both connections and frame age before calling the permit. The age limit is
+in seconds from capture. A pause, device change, stop or expired frame can
+still prevent a write after consumption. Discard a stale decision and observe
+again. Keep releases on the interaction returned by `input_for()` so that
+expiry or refusal of a new action cannot block cleanup. Launch and management
+commands are unavailable on this path.
+
+Both authorization methods return the agent's reply dictionary. For
+`move_relative_native`, supply signed 32-bit integer deltas and optionally
+the boolean `no_coalesce` (default `False`). Invalid parameters or missing
+capabilities raise `AgentError` before the callback. A successful receipt
+still requires independent confirmation of the effect.
 
 ## Native relative mouse input
 

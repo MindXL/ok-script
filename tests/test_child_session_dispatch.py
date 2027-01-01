@@ -53,7 +53,7 @@ class Peer:
                                                  protocol.RELATIVE_MOUSE_CAPABILITY])
         elif cmd == 'window_info':
             state.window()
-            reply = dict(identity, exists=True, foreground=True, target_pid=3, hwnd=4, width=17, height=11)
+            reply = dict(identity, **state.target)
         elif cmd in ('stream_start', 'stream_stop', 'stream_status'):
             reply = dict(ok=True, state='stopped' if cmd == 'stream_stop' else 'running')
         else:
@@ -66,7 +66,7 @@ class Peer:
             reply = dict(ok=True)
         self.reader.seek(0)
         self.reader.truncate()
-        if cmd == 'click' and state.receipt is not None:
+        if cmd in ('click', 'launch') and state.receipt is not None:
             self.reader.write(state.receipt)
             self.reader.seek(0)
             return
@@ -79,6 +79,7 @@ def wire(monkeypatch):
     import ok.child_session as package
 
     state = SimpleNamespace(info=dict(pid=5, port=123, token='auth', session=2, instance='first'),
+                            target=dict(exists=True, foreground=True, target_pid=3, hwnd=4, width=17, height=11),
                             writes=[], received=[], effects=[], after_effect=Mock(), window=Mock(),
                             lose_reply=False, receipt=None, now=150)
     state.host = Mock(settings=lambda: {'elevate': True})

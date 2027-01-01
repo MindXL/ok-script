@@ -4,6 +4,7 @@ import ctypes
 import socket
 import sys
 import threading
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,19 +18,37 @@ from test_child_session_stream_win32 import require_global_mapping
 pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows Agent and shared memory')
 
 
-def _task_move(dev, bound):
+def _task_move(dev, bound, authorized):
     command = 'move_relative_native'
     params = dict(dx=7, dy=-11, no_coalesce=bound)
 
-    def attempt(interaction):
-        try:
-            return interaction.move_relative_native(**params)
-        except protocol.AgentError as exc:
-            return exc
-
     def exercise(task):
+        interaction = task.executor.interaction
+        client = interaction.client
+        if authorized:
+            client.call('ping')
+            connection = client.connection_id
+
+        def attempt(stream=None, packet=None):
+            permit = Mock(return_value=None)
+            try:
+                if not authorized:
+                    inputs = interaction if stream is None else stream.input_for(packet, max_age=2)
+                    return inputs.move_relative_native(**params)
+                options = dict(params=params, expected_connection=connection, before_send=permit)
+                if stream is None:
+                    reply = client.call_once(command, **options)
+                else:
+                    reply = stream.submit_input(packet, command, max_age=2, **options)
+                assert reply == {'ok': True}
+            except protocol.AgentError as exc:
+                return exc
+            finally:
+                if authorized:
+                    permit.assert_called_once_with()
+
         if not bound:
-            return dict(cmd=command, **params), attempt(task.executor.interaction)
+            return dict(cmd=command, **params), attempt()
 
         dev.app.publish(1)
         with task.capture_stream() as stream:
@@ -37,7 +56,7 @@ def _task_move(dev, bound):
             packet = stream.wait_next(timeout=2)
             decision = protocol.decision_request(packet, packet.capture_ns + 2_000_000_000)
             expected = dict(cmd='stream_input', action=command, params=params, decision=decision)
-            outcome = attempt(stream.input_for(packet, max_age=2))
+            outcome = attempt(stream, packet)
             if isinstance(outcome, protocol.InputOutcomeUnknown):
                 assert task.executor.get_frame_snapshot() is None
                 with pytest.raises(StreamStopped):
@@ -51,14 +70,14 @@ def _task_move(dev, bound):
     return dev.app.result
 
 
-@pytest.fixture(params=['ordinary', 'bound'])
+@pytest.fixture(params=['ordinary', 'bound', 'authorized', 'authorized_bound'])
 def native_move(request, child_task, inputs, monkeypatch):
     dev, agent = child_task
     _, _, agent.input = inputs
     client = dev.executor.interaction.client
     monkeypatch.setattr('win32process.GetWindowThreadProcessId', lambda hwnd: (0, 3))
     monkeypatch.setattr('win32gui.GetForegroundWindow', lambda: 4)
-    bound = request.param == 'bound'
+    bound = request.param.endswith('bound')
     if bound:
         require_global_mapping()
 
@@ -113,7 +132,7 @@ def native_move(request, child_task, inputs, monkeypatch):
         monkeypatch.setattr(relative_mouse, '_send_input', lambda: submit)
         monkeypatch.setattr(socket.socket, 'sendall', wire)
         monkeypatch.setattr(protocol, 'send_message', respond)
-        expected, outcome = _task_move(dev, bound)
+        expected, outcome = _task_move(dev, bound, request.param.startswith('authorized'))
         if bound:
             assert not agent._worker.thread.is_alive()
         (sock, message), = requests

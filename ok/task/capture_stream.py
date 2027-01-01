@@ -2,8 +2,10 @@
 
 import threading
 import time
+from collections.abc import Callable, Mapping
 
-from ok.child_session.client import _TaskInputCheck
+from ok.child_session import authorization
+from ok.child_session.client import StreamClient, _TaskInputCheck
 from ok.child_session.protocol import RELEASE_COMMANDS, AgentError, InputOutcomeUnknown
 from ok.child_session.stream import FramePacket, StaleDecision, StreamBusy, StreamError, StreamStopped
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
@@ -37,7 +39,7 @@ class TaskCaptureStream:
         self._cancelled = ExitEvent()
         self._interrupted_by_pause = False
         self._client = None
-        self._packet = None
+        self._packet: FramePacket | None = None
         self._spec = None
         self._check_task()
 
@@ -95,9 +97,15 @@ class TaskCaptureStream:
                 self._check_task()
             raise
 
+    def _revoke_input(self):
+        client = self._client
+        if isinstance(client, StreamClient):
+            client.revoke_input()
+
     def _invalidate(self):
         # May run on a heartbeat/device thread. Never call the backend, scene
         # or task code from here. A delayed callback cannot clear a newer run.
+        self._revoke_input()
         self._cancelled.set()
         with self.executor.lock:
             self._packet = None
@@ -170,17 +178,75 @@ class TaskCaptureStream:
             self.stop()
             raise
 
-    def input_for(self, packet: FramePacket, *, max_age: float) -> ChildSessionInteraction:
-        """Bind ChildSession input to this task's latest packet. Age is in seconds from capture."""
+    def _decision(self, packet: FramePacket, max_age: float):
+        authorization.check_not_authorizing()
         stream = self._check_active()
         if type(max_age) not in (int, float) or not 0 < max_age <= threading.TIMEOUT_MAX:
             raise ValueError('invalid maximum decision frame age')
-        if packet is None or packet is not self._packet:
+        if packet is not self._packet or packet is None:
             raise StaleDecision('expected the most recent packet from this task')
         expires_ns = packet.capture_ns + int(max_age * 1e9)
-        client = self._interaction.client
+        return stream, expires_ns, self._interaction.client
+
+    def _input_check(self, stream, client, packet: FramePacket, expires_ns, release):
+        def check_local():
+            # Defer teardown until the input connection lock is free.
+            if self._require_local_owner() is not stream or self._interaction.client is not client:
+                raise StreamStopped('stream input device changed')
+            if not release and (packet is not self._packet or self.executor._frame is not packet.image
+                                or not packet.capture_ns <= time.perf_counter_ns() < expires_ns):
+                raise StaleDecision('decision frame expired or replaced')
+
+        return _TaskInputCheck(stream, check_local)
+
+    def submit_input(self, packet: FramePacket, action: str, /, *, max_age: float,
+                     params: Mapping[str, object], expected_connection: object,
+                     before_send: Callable[[], None] | None = None) -> dict:
+        """Authorize one input for the latest decision frame on a pinned connection.
+
+        Age is in seconds from capture. The callback runs at most once, under
+        the input connection lock. It must return None or raise without blocking.
+        Use input_for() for unconditional releases.
+        """
+        authorization.check_not_authorizing()
+        if expected_connection is None:
+            raise AgentError('submit_input requires an authenticated connection')
+        if before_send is not None and not callable(before_send):
+            raise AgentError('before_send must be callable')
+        spec = self._spec
+        size = (spec.width, spec.height) if spec is not None else None
+        values = authorization.snapshot(action, params, bound=True, size=size)
+        stream, expires_ns, client = self._decision(packet, max_age)
+        check = self._input_check(stream, client, packet, expires_ns, False)
+        refused = False
+
+        def consume():
+            nonlocal refused
+            # Business exceptions, including AgentError, must propagate intact
+            # without revoking a healthy stream or interfering with releases.
+            if before_send is not None:
+                refused = True
+                authorization.authorize(before_send)
+                refused = False
+
+        try:
+            check()
+            return client._stream_input(stream, packet, expires_ns, action, values, check,
+                                        expected_connection=expected_connection,
+                                        consume=consume if before_send is not None else None)
+        except StaleDecision:
+            raise
+        except (StreamError, AgentError, TaskDisabledException, FinishedException) as error:
+            if not refused:
+                _cleanup_preserving_input_error(self.stop, error)
+            raise
+
+    def input_for(self, packet: FramePacket, *, max_age: float) -> ChildSessionInteraction:
+        """Bind ChildSession input to this task's latest packet. Age is in seconds from capture."""
+        stream, expires_ns, client = self._decision(packet, max_age)
 
         def send(action, **params):
+            authorization.check_not_authorizing()
             release = action in RELEASE_COMMANDS
             if release and self._cancelled.is_set():
                 # Revocation owns the old generation's releases. A late up
@@ -188,17 +254,8 @@ class TaskCaptureStream:
                 return
             self._check_active()
 
-            def check_local():
-                # Called again just before transmission, under the input
-                # connection lock. Defer teardown until that lock is free.
-                if self._require_local_owner() is not stream or self._interaction.client is not client:
-                    raise StreamStopped('stream input device changed')
-                if not release and (packet is not self._packet or self.executor._frame is not packet.image
-                                    or not packet.capture_ns <= time.perf_counter_ns() < expires_ns):
-                    raise StaleDecision('decision frame expired or replaced')
-
             try:
-                check_current = _TaskInputCheck(stream, check_local)
+                check_current = self._input_check(stream, client, packet, expires_ns, release)
                 check_current()
                 return client.stream_input(stream, packet, expires_ns, action, params, check_current=check_current)
             except StaleDecision:
