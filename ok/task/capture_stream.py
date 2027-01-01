@@ -207,7 +207,9 @@ class TaskCaptureStream:
             raise AgentError('submit_input requires an authenticated connection')
         if before_send is not None and not callable(before_send):
             raise AgentError('before_send must be callable')
-        values = authorization.snapshot(action, params, bound=True)
+        spec = self._spec
+        size = (spec.width, spec.height) if spec is not None else None
+        values = authorization.snapshot(action, params, bound=True, size=size)
         stream, expires_ns, client = self._decision(packet, max_age)
         check = self._input_check(stream, client, packet, expires_ns, False)
         refused = False

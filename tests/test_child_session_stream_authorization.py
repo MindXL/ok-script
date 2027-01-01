@@ -79,6 +79,9 @@ def test_permit_follows_probes_and_encoding_on_original_socket(decision, monkeyp
 
 @pytest.mark.parametrize('action,params', [
     ('launch', {'path': 'a'}), ('key_up', {'key': 'a'}), ('mouse_up', {}), ('front', {}),
+    ('key_down', {'key': 'not_a_key'}), ('send_key', {'key': 'ctrl+a'}),
+    ('click', dict(x=-2, y=8)), ('mouse_down', dict(x=0, y=-1)), ('move', dict(x=17, y=0)),
+    ('scroll', dict(x=16, y=11, amount=1)), ('swipe', dict(from_x=0, from_y=0, to_x=17, to_y=10)),
     ('stream_stop', {}), ('stream_input', {}), ('click', {'decision': {}}),
     ('move_relative_native', {'dx': True, 'dy': 1}), ('move_relative_native', {'dx': 1 << 31, 'dy': 1}),
     ('move_relative_native', {'dx': 1, 'dy': 2, 'no_coalesce': 0}),
