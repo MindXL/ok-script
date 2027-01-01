@@ -73,12 +73,20 @@ for this project, Windows session and permission setting. A connected desktop
 can still be waiting for the agent. Turning the option off allows either an
 ordinary or an elevated agent.
 
-Stop tasks and release held keys and mouse buttons before changing permissions.
+Stop running tasks, cancel queued work and release held keys and mouse buttons
+before changing permissions. Pausing a task can leave work queued. Close any
+active capture stream and allow its worker to finish releasing capture and input.
 When switching to admin, the host can ask an idle ordinary agent to exit and
 launch a replacement without signing out the desktop. A busy agent or an older
 agent without this capability stays in place. Close other clients using this
 project and retry starting the task. For an older agent, close it normally
 when idle and start again with the updated version.
+
+After a disconnect or permission change, wait for a fresh agent response.
+Open a new stream and make decisions from new packets. Discard old input
+bindings. Use `recover_frame()` only after leaving the stream context, within
+the same task run and on the original device and target. It cannot restore a
+stream across a pause, device change or session loss.
 
 If startup times out, check `logs/child_session_agent.log` in the project and
 `%LOCALAPPDATA%\ok-script\child_session\agent-boot.log`. Check for denied access,
@@ -166,6 +174,10 @@ repeating the move.
 
 ## Limitations
 
+- If Remote Desktop Services stops and Windows cannot identify the current
+  child session, the host cannot verify the agent for sign-out. The session
+  may remain signed in. Wait for the service to recover, reconnect and check
+  the session before trying **Stop** again.
 - Tasks that call Win32 functions or Pynput on the host directly (for example to
   read a window handle or move the real cursor) do not reach the child session.
   Use the task's interaction methods instead.

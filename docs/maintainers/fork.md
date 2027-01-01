@@ -80,7 +80,7 @@ git merge --no-ff --no-edit $to
 | --- | --- | --- | --- | --- |
 | 按任务持续截图、决策帧输入保护和故障恢复 | — | `3.0.38+mindxl.1` | — | Fork 专属 · [设计](child-session-stream.md) · [验收](child-session-stream-s5.md) |
 | 普通和决策帧绑定的原生相对鼠标输入 | — | `3.0.38+mindxl.1` | — | Fork 专属 · [设计](child-session-relative-input.md) · [交付记录](child-session-relative-input-r5.md) |
-| ChildSession 管理员 Agent 启动竞争修复 | 未提交 | 未发布 | — | 计划贡献 |
+| ChildSession 管理员 Agent 启动竞争修复 | 未提交 | 未发布 | — | 计划贡献 · [恢复与回归检查](child-session-recovery.md) |
 
 ## 版本与下游安装
 
