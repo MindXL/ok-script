@@ -3,6 +3,7 @@
 import threading
 import time
 
+from ok.child_session.client import _TaskInputCheck
 from ok.child_session.protocol import RELEASE_COMMANDS, AgentError, InputOutcomeUnknown
 from ok.child_session.stream import FramePacket, StaleDecision, StreamBusy, StreamError, StreamStopped
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
@@ -146,13 +147,17 @@ class TaskCaptureStream:
     def __exit__(self, exc_type, error, traceback):
         _cleanup_preserving_input_error(self.finish, error)
 
-    def _require_active(self):
+    def _require_local_owner(self):
         self._check_task()
         client = self._client
         if (client is None or self._cancelled.is_set() or self.executor._capture_stream is not self
                 or self.executor.method is not self._capture or self.executor.interaction is not self._interaction
                 or not self._capture.is_stream_pair(self._interaction)):
             raise StreamStopped('capture stream is no longer active for this task and device')
+        return client
+
+    def _require_active(self):
+        client = self._require_local_owner()
         client.check_running()
         return client
 
@@ -183,16 +188,17 @@ class TaskCaptureStream:
                 return
             self._check_active()
 
-            def check_current():
+            def check_local():
                 # Called again just before transmission, under the input
                 # connection lock. Defer teardown until that lock is free.
-                if self._require_active() is not stream or self._interaction.client is not client:
+                if self._require_local_owner() is not stream or self._interaction.client is not client:
                     raise StreamStopped('stream input device changed')
                 if not release and (packet is not self._packet or self.executor._frame is not packet.image
                                     or not packet.capture_ns <= time.perf_counter_ns() < expires_ns):
                     raise StaleDecision('decision frame expired or replaced')
 
             try:
+                check_current = _TaskInputCheck(stream, check_local)
                 check_current()
                 return client.stream_input(stream, packet, expires_ns, action, params, check_current=check_current)
             except StaleDecision:

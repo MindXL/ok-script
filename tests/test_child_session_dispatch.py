@@ -4,13 +4,21 @@ import io
 import json
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from ok.child_session import client, protocol
+from ok.child_session.stream import FramePacket, FrameStream, StaleDecision, StreamStopped
+from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
+from ok.device.interaction_methods.child_session import ChildSessionInteraction
+from ok.task.task import BaseTask
+from ok.util.handler import ExitEvent
+from test_executor_jobs import make_test_executor
 
 
 class Peer:
@@ -41,12 +49,17 @@ class Peer:
         if cmd in ('hello', 'ping'):
             if cmd == 'hello':
                 assert request['token'] == state.info['token'] and request['require_admin']
-            reply = identity
+            reply = dict(identity, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY,
+                                                 protocol.RELATIVE_MOUSE_CAPABILITY])
         elif cmd == 'window_info':
             state.window()
-            reply = dict(identity, exists=True, hwnd=4, width=17, height=11)
+            reply = dict(identity, exists=True, foreground=True, target_pid=3, hwnd=4, width=17, height=11)
+        elif cmd in ('stream_start', 'stream_stop', 'stream_status'):
+            reply = dict(ok=True, state='stopped' if cmd == 'stream_stop' else 'running')
         else:
-            state.effects.append(cmd)
+            if cmd == 'stream_input':
+                protocol.parse_decision(request['decision'])
+            state.effects.append(request.get('action', cmd))
             state.after_effect()
             if state.lose_reply:
                 return
@@ -67,12 +80,14 @@ def wire(monkeypatch):
 
     state = SimpleNamespace(info=dict(pid=5, port=123, token='auth', session=2, instance='first'),
                             writes=[], received=[], effects=[], after_effect=Mock(), window=Mock(),
-                            lose_reply=False, receipt=None)
+                            lose_reply=False, receipt=None, now=150)
     state.host = Mock(settings=lambda: {'elevate': True})
     monkeypatch.setattr(package, 'host', state.host, raising=False)
     monkeypatch.setattr(package, 'win_api', Mock(child_session_id=lambda: 2), raising=False)
     monkeypatch.setattr(socket, 'create_connection', lambda *args, **kwargs: Peer(state))
     monkeypatch.setattr(client.AgentClient, 'agent_info', lambda self: state.info.copy())
+    monkeypatch.setattr(client, 'time', SimpleNamespace(perf_counter_ns=lambda: state.now))
+    monkeypatch.setattr(FrameStream, 'create', Mock(return_value=Mock(spec=FrameStream)))
     state.agent = client.AgentClient('project')
     yield state
     state.agent.close()
@@ -199,6 +214,29 @@ def test_same_port_and_pid_cannot_transfer_a_pending_click(wire, monkeypatch):
     assert wire.effects == ['click']
 
 
+@pytest.mark.parametrize('change', ['window', 'control', 'input', 'stop', 'expiry'])
+def test_two_connections_remain_bound_until_dispatch(wire, monkeypatch, change):
+    agent = wire.agent
+    with agent.start_stream() as stream:
+        packet = FramePacket(stream.spec, 2, 100, 110, 120, None)
+        pause = Pause()
+
+        def check_current():
+            assert agent.connection_id is not stream._control.connection_id
+            monkeypatch.setattr(agent, 'agent_info', lambda: pause() or wire.info.copy())
+
+        if change == 'window':
+            wire.window.side_effect = pause
+        interrupt = dict(window=agent.invalidate_connection, control=stream._control.invalidate_connection,
+                         input=agent.invalidate_connection, stop=stream.close,
+                         expiry=lambda: setattr(wire, 'now', 200))[change]
+        error = pause.race(lambda: agent.stream_input(stream, packet, 200, 'click', {}, check_current=check_current),
+                           interrupt)
+        assert 'stream_input' not in wire.received and not wire.effects
+        assert isinstance(error, StaleDecision if change == 'expiry' else StreamStopped)
+    assert stream._closed.is_set() and not stream._heartbeat.is_alive()
+
+
 @pytest.mark.parametrize('lost', [False, True])
 def test_revocation_after_effect_preserves_receipt_or_unknown(wire, lost):
     agent = wire.agent
@@ -213,6 +251,21 @@ def test_revocation_after_effect_preserves_receipt_or_unknown(wire, lost):
     assert isinstance(error, protocol.InputOutcomeUnknown) if lost else error is None
 
 
+@pytest.mark.parametrize('lost', [False, True])
+def test_revocation_after_native_effect_preserves_receipt_or_unknown(wire, lost):
+    agent = wire.agent
+    wire.lose_reply = lost
+    pause = Pause()
+    wire.after_effect.side_effect = pause
+    interaction = ChildSessionInteraction(None, client=agent)
+    action = Mock(side_effect=lambda: interaction.move_relative_native(1, -2))
+    error = pause.race(action, agent.invalidate_connection)
+    action.assert_called_once_with()
+    assert wire.received == ['hello', 'move_relative_native']
+    assert wire.effects == ['move_relative_native']
+    assert isinstance(error, protocol.InputOutcomeUnknown) if lost else error is None
+
+
 @pytest.mark.parametrize('down,up', [('key_down', 'key_up'), ('mouse_down', 'mouse_up')])
 def test_explicit_release_after_disconnect_reauthenticates(wire, down, up):
     wire.agent.call(down, key='a')
@@ -222,6 +275,50 @@ def test_explicit_release_after_disconnect_reauthenticates(wire, down, up):
     assert wire.effects == [down, up]
 
 
+def test_cancel_while_authorizing_stream_start(wire, monkeypatch):
+    cancel = ExitEvent()
+    pause = Pause()
+
+    def create(spec):
+        monkeypatch.setattr(client.AgentClient, 'agent_info', lambda self: pause() or wire.info.copy())
+        return Mock(spec=FrameStream)
+
+    monkeypatch.setattr(FrameStream, 'create', create)
+    error = pause.race(lambda: wire.agent.start_stream(cancelled=cancel), cancel.set)
+    assert isinstance(error, StreamStopped)
+    assert wire.received == ['hello', 'window_info']
+
+
+@pytest.mark.parametrize('change', ['pause', 'run'])
+def test_real_task_loses_its_decision_during_last_identity_read(wire, monkeypatch, change):
+    event = ExitEvent()
+    window = ChildSessionWindow(wire.agent, event)
+    capture = ChildSessionCaptureMethod(wire.agent, window, event)
+    executor = make_test_executor(capture, ChildSessionInteraction(capture, window))
+    executor.exit_event = event
+    executor.paused = False
+    task = executor.current_task = BaseTask(executor, SimpleNamespace(tr=str))
+    task.running = task._enabled = True
+    pause = Pause(2)  # Validate window_info, then authorize stream_input on this socket.
+
+    def submit():
+        executor.thread = threading.current_thread()
+        with task.capture_stream() as stream:
+            wire.now = time.perf_counter_ns()
+            packet = FramePacket(stream._spec, 2, wire.now, wire.now, wire.now, np.zeros((11, 17, 3), np.uint8))
+            stream._client._frames.wait_next.return_value = packet
+            inputs = stream.input_for(stream.wait_next(timeout=1), max_age=10)
+            wire.window.side_effect = lambda: monkeypatch.setattr(wire.agent, 'agent_info',
+                                                                   lambda: pause() or wire.info.copy())
+            inputs.move_relative_native(1, 2)
+
+    interrupt = executor.pause if change == 'pause' else lambda: executor.invalidate_child_capture(capture)
+    error = pause.race(submit, interrupt)
+    assert 'stream_input' not in wire.received and not wire.effects
+    assert isinstance(error, StreamStopped)
+    assert executor._capture_stream is None and executor._frame is None
+
+
 def test_encoding_failure_is_not_an_unknown_input(wire):
     with pytest.raises(protocol.AgentError) as error:
         wire.agent.call('input_text', text='\ud800')
@@ -229,6 +326,23 @@ def test_encoding_failure_is_not_an_unknown_input(wire):
     assert wire.received == ['hello']
     assert wire.agent.call('input_text', text='ok')['ok']
     assert wire.effects == ['input_text']
+
+
+@pytest.mark.parametrize('connected', [False, True])
+def test_revocation_before_first_action_cannot_rebind_a_decision(wire, connected):
+    agent = wire.agent
+    if connected:
+        agent.call('ping')
+    with agent.start_stream() as stream:
+        packet = FramePacket(stream.spec, 2, 100, 110, 120, None)
+        agent.invalidate_connection()
+        agent.call('ping')
+        assert stream.status()['state'] == 'running'
+        with pytest.raises(StreamStopped, match='connection changed'):
+            agent.stream_input(stream, packet, 200, 'click', {}, check_current=stream.check_running)
+        assert 'stream_input' not in wire.received
+    assert agent.call('click')['ok']
+    assert wire.effects == ['click']
 
 
 def test_stale_expected_connection_does_not_close_the_new_one(wire):
