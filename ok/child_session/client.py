@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import BinaryIO
 
 import numpy as np
 
@@ -79,12 +80,12 @@ class AgentClient:
     def __init__(self, project_dir: str):
         self.project_dir = project_dir
         self._lock = threading.RLock()
-        self._sock = None
-        self._reader = None
+        self._sock: socket.socket | None = None
+        self._reader: BinaryIO | None = None
         self._agent = None
         self._hello = None
         self._generation = self._socket_generation = 0
-        self.connection_id = None
+        self.connection_id: object | None = None
         self.last_error: str | None = None
 
     def agent_info(self):
@@ -262,6 +263,8 @@ class AgentClient:
         # here: this particular socket authenticated the command and its reply.
         sock, connection = self._sock, self.connection_id
         try:
+            if sock is None:
+                raise AgentNotReady('missing child-session socket')
             data = self._prepare(cmd, params, stream, check_local)
             if self.windows_session:
                 with _dispatch_lock:

@@ -49,7 +49,7 @@ class ObservedClient(AgentClient):
         super().__init__(str(project))
         self.actions = []
 
-    def _exchange(self, cmd, *context, **params):
+    def _exchange(self, cmd, /, *context, **params):
         if cmd not in protocol.INPUT_COMMANDS and cmd != 'stream_input':
             return super()._exchange(cmd, *context, **params)
         action = dict(cmd=cmd, **params)
