@@ -15,6 +15,7 @@ if sys.platform != 'win32':
 from ok.child_session import agent_server, host, protocol, recovery, win_api
 from ok.child_session.client import AgentClient
 from ok.child_session.protocol import AgentError
+from ok.child_session.stream import FramePacket, FrameStream, StreamSpec
 
 
 @pytest.mark.parametrize('mismatch', ['user', 'session', 'elevated', None])
@@ -50,7 +51,7 @@ def pair(tmp_path, monkeypatch):
     monkeypatch.setattr(win_api, 'child_session_id', lambda: 42)
     monkeypatch.setattr(win_api, 'is_elevated', lambda: False)
     monkeypatch.setattr(host, 'settings', lambda: {'elevate': True})
-    monkeypatch.setattr('ok.child_session.agent_input.Input', Mock())
+    monkeypatch.setattr('ok.child_session.agent_input.Input', lambda *args: Mock())
     host.write_agent_config(project, {}, [], elevate=True)
     agent = agent_server.Agent(project, Mock())
     agent.window = Mock(hwnd=1)
@@ -72,9 +73,10 @@ def pair(tmp_path, monkeypatch):
         worker.start()
         return local
 
-    def join():
-        threads[-1].join(2)
-        assert not threads[-1].is_alive()
+    def join(thread=None):
+        thread = thread or threads[-1]
+        thread.join(3)
+        assert not thread.is_alive()
 
     def exited(timeout):
         if timeout == 0:
@@ -97,7 +99,8 @@ def pair(tmp_path, monkeypatch):
 
     try:
         yield SimpleNamespace(agent=agent, executor=executor, project=project, state=state, path=path,
-                              connect=connect, join=join, exited=exited, process=process, info=info, retire=retire)
+                              connect=connect, threads=threads, join=join, exited=exited, process=process,
+                              info=info, retire=retire)
     finally:
         client.close()
         for sock in sockets:
@@ -124,11 +127,14 @@ def test_local_work_prevents_retirement(pair, attr):
     assert not pair.agent.exit_event.is_set()
 
 
-@pytest.mark.parametrize('command', ['frame', 'click', 'ping'])
+@pytest.mark.parametrize('command', ['frame', 'stream_recover_frame', 'click', 'ping'])
 def test_connected_client_and_inflight_work_prevent_retirement(pair, command):
     started, resume = threading.Event(), threading.Event()
+    spec = StreamSpec(42, 3, 1, 17, 11)
 
     def block(*args, recovery=None):
+        if command == 'stream_recover_frame':
+            assert recovery == spec
         started.set()
         assert resume.wait(3)
 
@@ -137,7 +143,8 @@ def test_connected_client_and_inflight_work_prevent_retirement(pair, command):
     with pair.connect() as sock, sock.makefile('rb') as reader:
         protocol.send_message(sock, dict(cmd='hello', token=pair.agent.token))
         assert protocol.read_message(reader)[0]['ok']
-        protocol.send_message(sock, {'cmd': command})
+        params = protocol.stream_request(spec) if command == 'stream_recover_frame' else {}
+        protocol.send_message(sock, dict(cmd=command, **params))
         if command == 'ping':
             assert protocol.read_message(reader)[0]['ok']
         else:
@@ -152,6 +159,144 @@ def test_connected_client_and_inflight_work_prevent_retirement(pair, command):
             protocol.read_message(reader)
 
 
+def _command(sock, reader, cmd, **params):
+    protocol.send_message(sock, dict(cmd=cmd, **params))
+    reply, _ = protocol.read_message(reader)
+    assert reply.get('ok') is True, reply
+    return reply
+
+
+@pytest.mark.parametrize('phase', ['first_frame', 'teardown', 'stopped'])
+def test_retirement_waits_for_both_stream_owner_and_worker(pair, monkeypatch, phase):
+    import numpy as np
+    from ok.child_session import stream_worker
+    from test_child_session_stream_win32 import require_global_mapping
+
+    require_global_mapping()
+    spec = StreamSpec(42, 3, 1, 17, 11)
+    blocked, resume, closing = threading.Event(), threading.Event(), threading.Event()
+    capture = Mock()
+    pair.agent.validate_target = Mock()
+    monkeypatch.setattr(stream_worker, '_open_capture', lambda window: capture)
+
+    def block(event):
+        event.set()
+        assert resume.wait(12)
+
+    def probe(*args, **kwargs):
+        if phase == 'first_frame':
+            block(blocked)
+        elif capture.get_frame_for_probe.call_count == 1:
+            return np.zeros((11, 17, 3), dtype=np.uint8)
+        else:
+            blocked.set()
+            with pair.agent._stream_lock:
+                worker = pair.agent._worker
+            assert worker._stop.wait(12)
+
+    capture.get_frame_for_probe.side_effect = probe
+    if phase == 'teardown':
+        capture.close.side_effect = lambda: block(closing)
+    with FrameStream.create(spec) as frames:
+        try:
+            with pair.connect() as sock, sock.makefile('rb') as reader:
+                owner = pair.threads[-1]
+                _command(sock, reader, 'hello', token=pair.agent.token, require_admin=False)
+                _command(sock, reader, 'stream_start', **protocol.stream_request(spec))
+                worker = pair.agent._worker
+                assert blocked.wait(3)
+                if phase != 'first_frame':
+                    assert frames.wait_next(timeout=1).seq == 1
+                with pytest.raises(recovery.AgentBusy):
+                    pair.retire()
+                pair.join()
+                assert not worker._stop.is_set()
+                if phase != 'first_frame':
+                    status = _command(sock, reader, 'stream_stop', generation=spec.generation.hex())
+                    if phase == 'teardown':
+                        assert closing.is_set()
+                        assert status['state'] == 'stopping' and status['error_type'] == 'TimeoutError'
+                    else:
+                        assert status['state'] == 'stopped'
+                        with pytest.raises(recovery.AgentBusy):
+                            pair.retire()
+                        pair.join()
+            pair.join(owner)
+            if phase != 'stopped':
+                assert worker.thread.is_alive() and not pair.agent._clients
+                with pytest.raises(recovery.AgentBusy):
+                    pair.retire()
+                pair.join()
+                assert not pair.agent.exit_event.is_set()
+        finally:
+            resume.set()
+            if pair.agent._worker:
+                pair.agent._worker.stop(timeout=3)
+        assert not worker.thread.is_alive()
+        capture.close.assert_called_once()
+    pair.retire()
+
+
+@pytest.mark.parametrize('kind,key', [('key', 'a'), ('mouse', 'right')])
+@pytest.mark.parametrize('cleanup', ['pending', 'failed', 'released'])
+def test_disconnected_bound_press_blocks_retirement_until_released(pair, kind, key, cleanup):
+    spec = StreamSpec(42, 3, 1, 17, 11)
+    packet = FramePacket(spec, 1, 100, 110, 120, Mock())
+    worker = Mock()
+    worker.spec = spec
+    worker.thread.is_alive.return_value = True
+    pair.agent._worker = worker
+    entered, resume = threading.Event(), threading.Event()
+    release = getattr(pair.agent.input, kind + '_up')
+    threads = []
+
+    def release_button(hwnd, button):
+        threads.append(threading.current_thread())
+        entered.set()
+        if cleanup == 'pending':
+            assert resume.wait(6)
+        if cleanup == 'failed':
+            raise OSError('release failed')
+
+    release.side_effect = release_button
+    try:
+        with pair.connect() as sock, sock.makefile('rb') as reader:
+            _command(sock, reader, 'hello', token=pair.agent.token, require_admin=False)
+            _command(sock, reader, 'stream_input', action=kind + '_down', params=dict(key=key),
+                     decision=protocol.decision_request(packet, 200))
+        pair.join()
+        worker.thread.is_alive.return_value = False
+        assert entered.wait(2)
+        if cleanup != 'pending':
+            pair.join(threads[0])
+        if cleanup == 'released':
+            pair.retire()
+        else:
+            with pytest.raises(recovery.AgentBusy):
+                pair.retire()
+            assert not pair.agent.exit_event.is_set()
+        release.assert_called_once_with(spec.hwnd, key)
+    finally:
+        resume.set()
+        for thread in threads:
+            pair.join(thread)
+
+
+def test_retirement_leaves_other_project_in_same_session_untouched(pair):
+    other_project = os.path.join(pair.project, 'other')
+    other = agent_server.Agent(other_project, Mock())
+    other.window = Mock(hwnd=2)
+    other_path = protocol.agent_file(other_project)
+    state = dict(other._identity(), port=12346, token=other.token)
+    protocol.write_json(other_path, state)
+    assert other.session == pair.agent.session
+    other.handle('mouse_down', {'key': 'right'})
+    pair.retire()
+    assert not other.exit_event.is_set()
+    assert protocol.read_json(other_path) == state
+    other.input.mouse_up.assert_not_called()
+
+
 def test_held_input_prevents_retirement_even_after_disconnect(pair):
     pair.agent.handle('key_down', {'key': 'a'})
     with pytest.raises(AgentError, match='refused'):
@@ -159,6 +304,16 @@ def test_held_input_prevents_retirement_even_after_disconnect(pair):
     assert not pair.agent.exit_event.is_set()
     pair.agent.handle('key_up', {'key': 'a'})
     pair.join()
+    pair.retire()
+
+
+@pytest.mark.parametrize('down,key,alias', [('key_down', 'lctrl', 'ctrl_l'), ('mouse_down', 'mouse4', 'xbutton1')])
+def test_ordinary_release_under_equivalent_name_clears_busy_state(pair, down, key, alias):
+    assert pair.agent.handle(down, {'key': key})[0]['ok']
+    with pytest.raises(recovery.AgentBusy):
+        pair.retire()
+    pair.join()
+    assert pair.agent.handle('key_up', {'key': alias})[0]['ok']
     pair.retire()
 
 
