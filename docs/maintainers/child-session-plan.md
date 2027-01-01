@@ -119,8 +119,10 @@ removes an old Run entry.
   `%LOCALAPPDATA%`, readable by both sessions (same user). Reject connections without it.
 - Windows agent identity: `hello`, `ping` and `window_info` replies and the
   `retire_idle` exchange use `agent_pid`. The host checks it against `pid` in
-  `<key>.agent.json`. Older agents that omit process and project identity can
-  still report status, but cannot be retired automatically.
+  `<key>.agent.json`. In a `window_info` reply, `pid` identifies the target
+  window's owner process and is omitted when no window exists. Older agents
+  that omit process and project identity can still report status, but cannot
+  confirm an `expected_window` or be retired automatically.
 - Commands: `hello`, `find_window`, `window_info`, `launch(path, args)`, `frame`,
   `click`, `mouse_down/up`, `move`, `scroll`, `key_down/up`, `send_key`, `input_text`,
   `swipe`, `shutdown`. Failures return an error message the host logs and raises.
