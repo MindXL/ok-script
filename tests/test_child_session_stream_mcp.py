@@ -43,6 +43,15 @@ def child_task(server, development):
     manager.capture_method.close()
 
 
+def assert_fresh_idle_screenshot(dev):
+    # The future publishes the terminal state before the executor clears its job.
+    deadline = time.monotonic() + 2
+    while dev.executor.current_job is not None and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert dev.executor.current_job is None
+    assert not dev.runner.screenshot()['cached']
+
+
 def test_mcp_rejects_ordinary_agent_before_task_reset(child_task):
     dev, agent = child_task
     agent.elevated = False
@@ -85,7 +94,7 @@ assert self.executor.get_frame_snapshot() is None
     result = wait_run(dev.runner, run['run_id'])
     assert result['state'] == 'succeeded', result
     agent.probe.close.assert_called_once()
-    assert not dev.runner.screenshot()['cached']
+    assert_fresh_idle_screenshot(dev)
     agent.legacy.do_get_frame_wait.assert_called_once()
 
 
@@ -285,4 +294,4 @@ def test_leaked_stream_is_revoked_before_failed_task_cleanup(child_task):
     assert result['state'] == 'failed' and 'after packet' in result['error'], result
     assert dev.app.events[-1] == 'cleanup'
     assert not agent._worker.thread.is_alive()
-    assert not dev.runner.screenshot()['cached']
+    assert_fresh_idle_screenshot(dev)
