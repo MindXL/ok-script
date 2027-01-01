@@ -49,12 +49,12 @@ class ObservedClient(AgentClient):
         super().__init__(str(project))
         self.actions = []
 
-    def _exchange(self, cmd, **params):
+    def _exchange(self, cmd, *context, **params):
         if cmd not in protocol.INPUT_COMMANDS and cmd != 'stream_input':
-            return super()._exchange(cmd, **params)
+            return super()._exchange(cmd, *context, **params)
         action = dict(cmd=cmd, **params)
         self.actions.append(action)
-        reply, payload = super()._exchange(cmd, **params)
+        reply, payload = super()._exchange(cmd, *context, **params)
         action['reply'] = reply
         return reply, payload
 

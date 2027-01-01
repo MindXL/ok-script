@@ -1886,7 +1886,7 @@ class TestAgentClientElevation(unittest.TestCase):
         self.enterContext(patch.object(host, 'settings', return_value=self.settings))
         self.session = self.enterContext(patch('ok.child_session.win_api.child_session_id', return_value=42))
         self.connect = self.enterContext(patch('socket.create_connection'))
-        self.send = self.enterContext(patch.object(protocol, 'send_message'))
+        self.send = self.connect.return_value.sendall
         self.read = self.enterContext(patch.object(protocol, 'read_message'))
         self.client = AgentClient('project')
         self.addCleanup(self.client.close)
@@ -1894,7 +1894,7 @@ class TestAgentClientElevation(unittest.TestCase):
             'port': 12345, 'pid': 7, 'session': 42, 'elevated': True, 'token': 'test'})
 
     def sent_commands(self):
-        return [call.args[1]['cmd'] for call in self.send.call_args_list]
+        return [protocol.parse_message_line(call.args[0])['cmd'] for call in self.send.call_args_list]
 
     def test_ordinary_handshake_overrides_admin_state_file_before_input(self):
         self.read.return_value = ({'ok': True, 'session': 42, 'elevated': False}, None)
