@@ -85,6 +85,8 @@ class TestResumeCallback(unittest.TestCase):
         executor = TaskExecutor.__new__(TaskExecutor)
         executor.lock = threading.Lock()
         executor.thread = threading.current_thread()
+        executor.current_job = None
+        executor.device_manager = SimpleNamespace(interaction=None)
         executor.paused = True
         executor.pause_start = executor.pause_end_time = 0
         executor.scene = Mock()

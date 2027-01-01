@@ -43,7 +43,7 @@ class ChildSessionInteraction(BaseInteraction):
         try:
             return self.client.call(cmd, **kwargs)
         except AgentError as e:
-            if cmd == RELATIVE_MOUSE_COMMAND:
+            if cmd == RELATIVE_MOUSE_COMMAND or getattr(self.client, 'strict_input', False) is True:
                 raise
             logger.error(f'child session {cmd} failed: {e}')
             return None

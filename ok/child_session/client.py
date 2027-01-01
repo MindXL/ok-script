@@ -29,6 +29,8 @@ def _relative_mouse_params(params):
 class AgentClient:
     """Thread-safe connection to the agent of one project. Reconnects on demand."""
 
+    attempts = 2
+
     def __init__(self, project_dir: str):
         self.project_dir = project_dir
         self._lock = threading.RLock()
@@ -120,14 +122,14 @@ class AgentClient:
                 if action == protocol.RELATIVE_MOUSE_COMMAND:
                     self._require_input_support(action, bound=bound)
                 return self._input_once(cmd, **kwargs)
-            for attempt in (1, 2):
+            for attempt in range(1, self.attempts + 1):
                 try:
                     self._connect()
                     reply, payload = self._exchange(cmd, **kwargs)
                     break
                 except (OSError, ConnectionError, ValueError) as e:
                     self.close()
-                    if attempt == 2 or cmd.startswith('stream_'):
+                    if attempt == self.attempts or cmd.startswith('stream_'):
                         self.last_error = str(e)
                         raise AgentError(f'child-session agent call {cmd} failed: {e}') from e
             if reply.get('error'):
