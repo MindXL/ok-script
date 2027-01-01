@@ -506,3 +506,19 @@ def test_driver_error_reports_unknown_without_replay(pair, monkeypatch):
         pair.client.call('click')
     pair.agent.input.click.assert_called_once()
     assert pair.client.connection_id is None
+
+
+def test_window_info_reports_target_pid_separately_from_agent_identity(pair, monkeypatch):
+    lookup = Mock(return_value=(8, 1234))
+    monkeypatch.setattr('win32process.GetWindowThreadProcessId', lookup)
+    monkeypatch.setattr('win32gui.GetWindowText', lambda hwnd: 'target')
+    monkeypatch.setattr('win32gui.GetForegroundWindow', lambda: 1)
+    monkeypatch.setattr(agent_server, 'ctypes', Mock())
+    pair.agent.window.client_size.return_value = (800, 600)
+    info = pair.agent.window_info()
+    assert info['pid'] == os.getpid()
+    assert (info['target_pid'], info['hwnd'], info['width'], info['height']) == (1234, 1, 800, 600)
+    pair.agent.window.client_size.assert_called_once_with(1)
+    pair.agent.window.hwnd = 0
+    assert 'target_pid' not in pair.agent.window_info()
+    lookup.assert_called_once_with(1)
