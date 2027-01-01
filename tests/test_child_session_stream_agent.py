@@ -1,5 +1,6 @@
 """Exercise both ends of the wire with real sockets and production Global mappings."""
 
+import os
 import socket
 import sys
 import threading
@@ -33,7 +34,7 @@ def server(monkeypatch, tmp_path):
     agent.elevated = True
     agent.window = Mock(hwnd=4)
     agent.validate_target = Mock()
-    agent.window_info = lambda: dict(agent._identity(), exists=True, foreground=True, target_pid=3,
+    agent.window_info = lambda: dict(agent._identity(), exists=True, foreground=True, pid=3,
                                      hwnd=4, width=17, height=11)
     agent.probe = Mock()
     agent.waiting = threading.Event()
@@ -60,7 +61,7 @@ def server(monkeypatch, tmp_path):
         return local
 
     monkeypatch.setattr(socket, 'create_connection', connect)
-    state = dict(agent._identity(), port=1, token=agent.token)
+    state = dict(port=1, token=agent.token, pid=os.getpid(), session=agent.session, instance=agent.instance)
     monkeypatch.setattr(AgentClient, 'agent_info', lambda self: state.copy())
     clients = [AgentClient(str(tmp_path)) for _ in range(3)]
     yield agent, *clients

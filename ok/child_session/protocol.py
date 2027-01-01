@@ -2,7 +2,9 @@
 
 Each request is one JSON line. Each reply is one JSON line; when it has ``len`` > 0,
 that many bytes of payload follow (a raw BGR frame). The first request on a connection
-must be ``hello`` with the agent's token.
+must be ``hello`` with the agent's token. Windows status and idle retirement
+messages identify the agent process with ``agent_pid``. When a target window
+exists, ``window_info`` reports its owner process as ``pid``.
 
 Both sessions belong to the same Windows user, so they share ``%LOCALAPPDATA%``:
 - ``<key>.agent.json`` — written by the agent: port, token, pid, session, elevated.
@@ -95,23 +97,50 @@ def parse_decision(req: dict):
     return spec, seq, capture, expires
 
 
-def agent_identity_issue(reply, session, project, pid=None):
+def legacy_agent_pid_layout(hello):
+    """Recognize the 3.0.39+mindxl.1/.2 layout only on the initial handshake."""
+    if not isinstance(hello, dict):
+        return False
+    capabilities = hello.get('capabilities')
+    return ('agent_pid' not in hello and 'pid' in hello and 'target_pid' not in hello
+            and 'project' in hello and isinstance(hello.get('instance'), str) and bool(hello['instance'])
+            and type(hello.get('version')) is int and hello['version'] == 1 and hello.get('retire_idle') is True
+            and isinstance(capabilities, list) and STREAM_CAPABILITY in capabilities)
+
+
+def normalize_legacy_status(reply, *, window=False):
+    """Translate one legacy reply without inferring either PID from the other."""
+    if (not isinstance(reply, dict) or 'agent_pid' in reply or 'pid' not in reply
+            or (not window and 'target_pid' in reply)):
+        raise AgentError('unexpected legacy agent PID layout')
+    status = reply.copy()
+    status['agent_pid'] = status.pop('pid')
+    if window and 'target_pid' in status:
+        status['pid'] = status.pop('target_pid')
+    return status
+
+
+def agent_identity_issue(reply, session, project, agent_pid=None, *, window=False):
     """Legacy agents authenticate through the project's state file but omit project and PID."""
     if type(session) is not int or type(reply.get('session')) is not int or reply['session'] != session:
         return f'agent does not match child session {session}'
     if 'project' in reply and reply['project'] != project_key(project):
         return 'agent belongs to a different project'
-    if 'pid' in reply and (type(reply['pid']) is not int or reply['pid'] <= 0
-                           or (pid is not None and reply['pid'] != pid)):
-        return 'child-session agent instance changed'
+    # Early streaming agents can report a window owner without an agent PID.
+    if 'pid' in reply and (not window or 'target_pid' in reply):
+        return 'unexpected child-session PID layout'
+    if any(key in reply for key in ('project', 'instance', 'agent_pid')):
+        reported = reply.get('agent_pid')
+        if type(reported) is not int or reported <= 0 or (agent_pid is not None and reported != agent_pid):
+            return 'child-session agent instance changed'
     return None
 
 
-def agent_issue(reply, session, project, elevate, *, pid=None, window=False):
+def agent_issue(reply, session, project, elevate, *, agent_pid=None, window=False):
     """Check a Windows hello, ping or window report. Only window reports may omit ok."""
     if not isinstance(reply, dict) or reply.get('error') or reply.get('ok', window) is not True:
         return 'invalid child-session agent response'
-    issue = agent_identity_issue(reply, session, project, pid)
+    issue = agent_identity_issue(reply, session, project, agent_pid, window=window)
     if issue:
         return issue
     if type(reply.get('elevated')) is not bool:

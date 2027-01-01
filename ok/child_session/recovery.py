@@ -90,12 +90,12 @@ def retire_idle(client, executor, project, session, info, current):
     key = protocol.project_key(project)
     if (not isinstance(info, dict) or info.get('retire_idle') is not True
             or not isinstance(info.get('instance'), str) or not info['instance']
-            or type(info.get('pid')) is not int or info['pid'] <= 0 or info.get('project') != key
+            or type(info.get('agent_pid')) is not int or info['agent_pid'] <= 0 or info.get('project') != key
             or type(session) is not int or session <= 0 or type(info.get('session')) is not int
             or info['session'] != session or info.get('elevated') is not False
             or protocol.project_key(client.project_dir) != key):
         raise AgentError('cannot confirm agent identity or idle retirement support')
-    expected = {k: info[k] for k in ('pid', 'session', 'project', 'instance', 'elevated')}
+    expected = {k: info[k] for k in ('agent_pid', 'session', 'project', 'instance', 'elevated')}
 
     def check_current():
         if (not current() or win_api.child_session_id() != session
@@ -105,15 +105,16 @@ def retire_idle(client, executor, project, session, info, current):
 
     def matches(reply):
         return (isinstance(reply, dict) and reply.get('ok') is True and 'error' not in reply
+                and 'pid' not in reply and 'target_pid' not in reply
                 and reply.get('unknown', False) is False and reply.get('busy', False) is False
                 and all(type(reply.get(k)) is type(v) and reply[k] == v for k, v in expected.items()))
 
     check_current()
     identity = client._identity()
-    if (identity is None or identity.pid != expected['pid'] or identity.instance != expected['instance']
-            or identity.session != session or not identity.require_admin):
+    if (identity is None or identity.agent_pid != expected['agent_pid']
+            or identity.instance != expected['instance'] or identity.session != session or not identity.require_admin):
         raise AgentError('agent changed before recovery')
-    with _ordinary_process(identity.pid, session) as exited:
+    with _ordinary_process(identity.agent_pid, session) as exited:
         try:
             with _reserve_client(client), \
                     socket.create_connection((protocol.HOST, identity.port), timeout=CONNECT_TIMEOUT) as conn, \
@@ -123,9 +124,15 @@ def retire_idle(client, executor, project, session, info, current):
                     raise AgentError('agent changed before recovery handshake')
                 protocol.send_message(conn, dict(cmd='hello', token=identity.token, version=protocol.PROTOCOL_VERSION))
                 hello, _ = protocol.read_message(reader, allow_payload=False)
+                legacy = protocol.legacy_agent_pid_layout(hello)
+                if legacy:
+                    hello = protocol.normalize_legacy_status(hello)
                 if not matches(hello) or hello.get('retire_idle') is not True:
                     raise AgentError('agent changed or cannot retire safely')
-                request = protocol._encode_message(dict(expected, cmd='retire_idle'))
+                fields = dict(expected, cmd='retire_idle')
+                if legacy:
+                    fields['pid'] = fields.pop('agent_pid')
+                request = protocol._encode_message(fields)
                 check_current()
                 if client._identity() != identity or exited(0):
                     raise AgentError('agent changed during recovery')
@@ -136,6 +143,8 @@ def retire_idle(client, executor, project, session, info, current):
                 reply, _ = protocol.read_message(reader, allow_payload=False)
                 if reply.get('busy') is True:
                     raise AgentBusy(f"agent refused recovery: {reply.get('error') or 'agent busy'}")
+                if legacy:
+                    reply = protocol.normalize_legacy_status(reply)
                 if not matches(reply) or reply.get('retiring') is not True:
                     raise AgentError('agent refused recovery: identity or elevation policy changed')
         except (OSError, ValueError) as exc:

@@ -39,7 +39,7 @@ def _relative_mouse_params(params):
 
 @dataclass(frozen=True)
 class _AgentIdentity:
-    pid: int
+    agent_pid: int
     port: int
     token: str = field(repr=False)
     session: int
@@ -66,7 +66,7 @@ class AgentNotReady(AgentError):
         super().__init__(reason)
         self.status = {'error': reason}
         if isinstance(reply, dict):
-            for field in ('session', 'elevated', 'project', 'pid', 'version', 'instance'):
+            for field in ('session', 'elevated', 'project', 'agent_pid', 'version', 'instance'):
                 if field in reply:
                     self.status[field] = reply[field]
 
@@ -84,6 +84,7 @@ class AgentClient:
         self._reader: BinaryIO | None = None
         self._agent = None
         self._hello = None
+        self._legacy_pid_layout = False
         self._generation = self._socket_generation = 0
         self.connection_id: object | None = None
         self.last_error: str | None = None
@@ -131,6 +132,7 @@ class AgentClient:
             self._reader = None
             self._agent = None
             self._hello = None
+            self._legacy_pid_layout = False
 
     def _check_generation(self, generation):
         if generation != self._generation:
@@ -154,19 +156,20 @@ class AgentClient:
         session = win_api.child_session_id()
         if (type(session) is not int or session != identity.session or self._identity() != identity
                 or not isinstance(reply, dict) or reply.get('instance') != identity.instance
-                or (identity.instance is not None and ('project' not in reply or 'pid' not in reply))
+                or (identity.instance is not None and ('project' not in reply or 'agent_pid' not in reply))
                 or reply.get('unknown', False) is not False
                 or (hello is not None and reply.get('elevated') is not hello.get('elevated'))):
             raise AgentNotReady('child session, agent or elevation requirement changed')
         issue = protocol.agent_issue(reply, session, self.project_dir, identity.require_admin,
-                                     pid=identity.pid, window=window)
+                                     agent_pid=identity.agent_pid, window=window)
         self._check_generation(self._socket_generation)
         if issue:
             error = AgentNotReady(issue, reply)
             if (identity.require_admin and reply.get('elevated') is False and reply.get('retire_idle') is True
                     and isinstance(identity.instance, str) and identity.instance
-                    and reply.get('pid') == identity.pid and 'project' in reply
-                    and protocol.agent_issue(reply, session, self.project_dir, False, pid=identity.pid) is None):
+                    and reply.get('agent_pid') == identity.agent_pid and 'project' in reply
+                    and protocol.agent_issue(reply, session, self.project_dir, False,
+                                             agent_pid=identity.agent_pid) is None):
                 error.status['retire_idle'] = True
             raise error
 
@@ -195,6 +198,9 @@ class AgentClient:
             self._reader = self._sock.makefile('rb')
             reply, _ = self._exchange('hello', token=identity.token, require_admin=identity.require_admin,
                                       version=protocol.PROTOCOL_VERSION)
+            self._legacy_pid_layout = protocol.legacy_agent_pid_layout(reply)
+            if self._legacy_pid_layout:
+                reply = protocol.normalize_legacy_status(reply)
             self._validate_status(reply, identity)
             with _dispatch_lock:
                 self._check_generation(self._socket_generation)
@@ -204,7 +210,7 @@ class AgentClient:
         except BaseException:
             self.close()
             raise
-        logger.info(f'connected to child-session agent pid={identity.pid} session={identity.session} '
+        logger.info(f'connected to child-session agent, agent_pid={identity.agent_pid} session={identity.session} '
                     f'elevated={reply.get("elevated")}')
 
     def _check_agent(self):
@@ -222,7 +228,7 @@ class AgentClient:
         # A spec may outlive its socket or be passed to a second client. Never
         # copy the authentication token into a packet, log or recovery request.
         agent = self._agent
-        fields = (protocol.project_key(self.project_dir), agent.session, agent.pid, agent.port, agent.instance,
+        fields = (protocol.project_key(self.project_dir), agent.session, agent.agent_pid, agent.port, agent.instance,
                   agent.token, agent.require_admin, self._hello['elevated'])
         return hashlib.sha256(json.dumps(fields).encode()).digest()
 
@@ -248,7 +254,7 @@ class AgentClient:
         # admitting a write so a local failure is never an unknown outcome.
         try:
             data = protocol._encode_message(dict(params, cmd=cmd))
-            if cmd != 'hello':
+            if cmd != 'hello' or self._agent is not None:
                 self._authorize(cmd, params)
             if stream is not None and params['action'] not in protocol.RELEASE_COMMANDS:
                 stream._frames.check_running()
@@ -314,11 +320,18 @@ class AgentClient:
                 reply, payload = protocol.read_message(self._reader, allow_payload=cmd == 'frame')
             if is_input:
                 self._validate_input_receipt(cmd, reply, payload)
-            elif self.windows_session and cmd in ('ping', 'window_info'):
-                # Older streaming agents report the window PID but no agent PID.
-                if (cmd == 'window_info' and self._agent.instance is None and 'project' not in reply
-                        and 'target_pid' not in reply and 'pid' in reply and self._supports(protocol.STREAM_CAPABILITY)):
-                    reply['target_pid'] = reply.pop('pid')
+            elif self.windows_session and connection is not None and cmd in ('hello', 'ping', 'window_info'):
+                # Only _connect negotiates the PID layout. A later hello is a status query.
+                if self._legacy_pid_layout:
+                    try:
+                        reply = protocol.normalize_legacy_status(reply, window=cmd == 'window_info')
+                    except AgentError as exc:
+                        raise AgentNotReady(str(exc)) from exc
+                elif cmd == 'window_info' and 'pid' in reply and 'agent_pid' not in reply:
+                    # Only a pre-instance stream handshake permits a window PID on its own.
+                    if (self._agent.instance is not None or not self._supports(protocol.STREAM_CAPABILITY)
+                            or any(key in self._hello for key in ('project', 'instance', 'agent_pid'))):
+                        raise AgentNotReady('missing child-session agent PID')
                 self._validate_status(reply, self._agent, window=cmd == 'window_info')
             elif self.windows_session and cmd in ('frame', 'stream_recover_frame', 'stream_start', 'stream_status'):
                 self._check_agent()
@@ -422,7 +435,7 @@ class AgentClient:
 
     def _confirm_window(self, expected):
         info, payload = self._exchange('window_info')
-        target = tuple(info.get(k) for k in ('session', 'target_pid', 'hwnd', 'width', 'height'))
+        target = tuple(info.get(k) for k in ('session', 'pid', 'hwnd', 'width', 'height'))
         if (payload or 'error' in info or info.get('exists') is not True or info.get('foreground') is not True
                 or any(type(value) is not int for value in target) or target != expected):
             raise AgentError('child-session target changed or lost focus')
@@ -438,7 +451,8 @@ class AgentClient:
                   before_send: Callable[[], None] | None = None) -> dict:
         """Submit one Windows input or launch on an already authenticated connection.
 
-        Optionally recheck (session, target_pid, hwnd, width, height) and focus.
+        Optionally recheck (session, pid, hwnd, width, height) and focus.
+        The PID belongs to the process that owns the target window.
         The synchronous callback runs at most once under the connection lock.
         It must return None or raise, without blocking or calling a client.
         Revocation can still prevent the write after authorization is consumed.
@@ -515,7 +529,7 @@ class AgentClient:
                 if not release:
                     # ChildSessionWindow.info() can be cached for a second.
                     window, _ = self._exchange('window_info')
-                    target = (window.get('target_pid'), window.get('hwnd'), window.get('width'), window.get('height'))
+                    target = (window.get('pid'), window.get('hwnd'), window.get('width'), window.get('height'))
                     if (window.get('exists') is not True or window.get('foreground') is not True
                             or any(type(value) is not int for value in target)
                             or target != (spec.pid, spec.hwnd, spec.width, spec.height)):
@@ -679,7 +693,7 @@ class StreamClient:
                 or window.get('session') != hello.get('session')):
             raise AgentError('stream requires a foreground game window in the agent session')
         try:
-            self.spec = StreamSpec(window.get('session'), window.get('target_pid'), window.get('hwnd'),
+            self.spec = StreamSpec(window.get('session'), window.get('pid'), window.get('hwnd'),
                                    window.get('width'), window.get('height'), _source=self._control._stream_source())
         except ValueError as e:
             raise AgentError('invalid stream target') from e

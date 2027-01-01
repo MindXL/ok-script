@@ -357,7 +357,7 @@ class Agent:
         return result[:limit]
 
     def _identity(self):
-        return {'project': protocol.project_key(self.project_dir), 'pid': os.getpid(), 'instance': self.instance,
+        return {'project': protocol.project_key(self.project_dir), 'agent_pid': os.getpid(), 'instance': self.instance,
                 'session': self.session, 'elevated': self.elevated}
 
     def window_info(self):
@@ -368,7 +368,7 @@ class Agent:
         if hwnd:
             width, height = self.window.client_size(hwnd)
             foreground = win32gui.GetForegroundWindow()
-            info.update(target_pid=win32process.GetWindowThreadProcessId(hwnd)[1],
+            info.update(pid=win32process.GetWindowThreadProcessId(hwnd)[1],
                         title=win32gui.GetWindowText(hwnd), width=width, height=height,
                         foreground=foreground == hwnd,
                         foreground_window=None if foreground == hwnd else {
@@ -574,6 +574,8 @@ class Agent:
         if not isinstance(state, dict) or state.get('token') != self.token:
             return False
         identity = self._identity()
+        # The state file keeps its original PID key.
+        identity['pid'] = identity.pop('agent_pid')
         # Older state files are scoped by their path and omit the project key.
         if 'project' not in state:
             del identity['project']
@@ -624,7 +626,6 @@ class Agent:
 
     def _serve_commands(self, conn):
         authed = False
-        legacy_window_pid = False
         control = False
         stream_input = False
         retiring = False
@@ -639,7 +640,6 @@ class Agent:
                         if self._retiring or self.exit_event.is_set():
                             return
                         self._clients.add(conn)
-                    legacy_window_pid = 'require_admin' not in req
                     authed = True
                 try:
                     if cmd in ('stream_start', 'stream_status', 'stream_stop'):
@@ -656,9 +656,6 @@ class Agent:
                         retiring = reply.get('retiring') is True
                     else:
                         reply, payload = self.handle(cmd, req)
-                        # Earlier clients use window_info.pid as the stream target.
-                        if legacy_window_pid and cmd == 'window_info' and 'target_pid' in reply:
-                            reply['pid'] = reply['target_pid']
                 except Exception as e:
                     # Expected rejections return a reply. An unexpected failure
                     # here can happen after the driver already accepted input.

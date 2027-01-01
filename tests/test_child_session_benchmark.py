@@ -45,10 +45,12 @@ def test_target_check_distinguishes_agent_and_window_processes(bench, monkeypatc
     target = dict(window, pid=3)
     client = MagicMock()
     report = dict(window, foreground=True, session=2)
-    for identity in (dict(pid=3), dict(pid=7, project='agent', target_pid=3), dict(target_pid=3)):
+    for identity in (dict(pid=3), dict(pid=7, project='agent', target_pid=3), dict(target_pid=3),
+                     dict(agent_pid=7, project='agent', pid=3)):
         client.call.return_value = dict(report, **identity)
         bench.check_target(client, target)
-    for wrong in (dict(pid=3, project='agent'), dict(pid=3, target_pid=7)):
+    for wrong in (dict(pid=3, project='agent'), dict(pid=3, target_pid=7),
+                  dict(agent_pid=3), dict(agent_pid=3, pid=7), dict(agent_pid=3, target_pid=3)):
         client.call.return_value = dict(report, **wrong)
         with pytest.raises(RuntimeError, match='target changed'):
             bench.check_target(client, target)
