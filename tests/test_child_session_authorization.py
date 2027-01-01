@@ -193,7 +193,7 @@ def test_final_authorization_follows_all_blocking_work(connected, monkeypatch):
 
 
 @pytest.mark.parametrize('change', [
-    dict(exists=False), dict(foreground=False), dict(target_pid=5), dict(hwnd=9),
+    dict(exists=False), dict(foreground=False), dict(pid=5), dict(pid=3.0), dict(pid='3'), dict(hwnd=9),
     dict(width=18), dict(height=12), dict(session=42), dict(elevated=False),
     dict(instance='different'), dict(width=17.0), dict(unknown=True), dict(ok=False),
 ])
@@ -205,12 +205,35 @@ def test_changed_window_or_agent_stops_before_callback(connected, change):
     assert connected.received == ['window_info']
 
 
-def test_legacy_agent_pid_cannot_stand_in_for_target_pid(connected):
-    del connected.target['target_pid']
-    with pytest.raises(AgentError):
+@pytest.mark.parametrize('fallback', [{}, {'target_pid': 5}])
+def test_missing_window_pid_cannot_be_inferred_from_other_fields(connected, fallback):
+    del connected.target['pid']
+    connected.target.update(fallback)
+    with pytest.raises(AgentError, match='target changed'):
         submit(connected, expected_window=(2, 5, 4, 17, 11))
     connected.permit.assert_not_called()
     assert connected.received == ['window_info']
+    assert connected.agent.connection_id is connected.connection
+
+
+@pytest.mark.parametrize('agent_pid', [None, 3])
+def test_matching_window_cannot_authorize_an_unverified_agent(connected, agent_pid):
+    if agent_pid is None:
+        del connected.status['agent_pid']
+    else:
+        connected.status['agent_pid'] = agent_pid
+    with pytest.raises(client.AgentNotReady):
+        submit(connected, expected_window=WINDOW)
+    connected.permit.assert_not_called()
+    assert connected.received == ['window_info']
+    assert connected.agent.connection_id is None
+
+
+def test_explicit_window_pid_can_match_the_agent_pid(connected):
+    connected.target['pid'] = connected.status['agent_pid']
+    assert submit(connected, expected_window=(2, 5, 4, 17, 11))['ok']
+    connected.permit.assert_called_once_with()
+    assert connected.received == ['window_info', 'click']
 
 
 @pytest.mark.parametrize('phase', ['preflight', 'encode', 'identity', 'policy', 'callback'])

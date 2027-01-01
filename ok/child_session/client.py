@@ -39,7 +39,7 @@ def _relative_mouse_params(params):
 
 @dataclass(frozen=True)
 class _AgentIdentity:
-    pid: int
+    agent_pid: int
     port: int
     token: str = field(repr=False)
     session: int
@@ -66,7 +66,7 @@ class AgentNotReady(AgentError):
         super().__init__(reason)
         self.status = {'error': reason}
         if isinstance(reply, dict):
-            for field in ('session', 'elevated', 'project', 'pid', 'version', 'instance'):
+            for field in ('session', 'elevated', 'project', 'agent_pid', 'version', 'instance'):
                 if field in reply:
                     self.status[field] = reply[field]
 
@@ -154,19 +154,20 @@ class AgentClient:
         session = win_api.child_session_id()
         if (type(session) is not int or session != identity.session or self._identity() != identity
                 or not isinstance(reply, dict) or reply.get('instance') != identity.instance
-                or (identity.instance is not None and ('project' not in reply or 'pid' not in reply))
+                or (identity.instance is not None and ('project' not in reply or 'agent_pid' not in reply))
                 or reply.get('unknown', False) is not False
                 or (hello is not None and reply.get('elevated') is not hello.get('elevated'))):
             raise AgentNotReady('child session, agent or elevation requirement changed')
         issue = protocol.agent_issue(reply, session, self.project_dir, identity.require_admin,
-                                     pid=identity.pid, window=window)
+                                     agent_pid=identity.agent_pid, window=window)
         self._check_generation(self._socket_generation)
         if issue:
             error = AgentNotReady(issue, reply)
             if (identity.require_admin and reply.get('elevated') is False and reply.get('retire_idle') is True
                     and isinstance(identity.instance, str) and identity.instance
-                    and reply.get('pid') == identity.pid and 'project' in reply
-                    and protocol.agent_issue(reply, session, self.project_dir, False, pid=identity.pid) is None):
+                    and reply.get('agent_pid') == identity.agent_pid and 'project' in reply
+                    and protocol.agent_issue(reply, session, self.project_dir, False,
+                                             agent_pid=identity.agent_pid) is None):
                 error.status['retire_idle'] = True
             raise error
 
@@ -204,7 +205,7 @@ class AgentClient:
         except BaseException:
             self.close()
             raise
-        logger.info(f'connected to child-session agent pid={identity.pid} session={identity.session} '
+        logger.info(f'connected to child-session agent, agent_pid={identity.agent_pid} session={identity.session} '
                     f'elevated={reply.get("elevated")}')
 
     def _check_agent(self):
@@ -422,7 +423,7 @@ class AgentClient:
 
     def _confirm_window(self, expected):
         info, payload = self._exchange('window_info')
-        target = tuple(info.get(k) for k in ('session', 'target_pid', 'hwnd', 'width', 'height'))
+        target = tuple(info.get(k) for k in ('session', 'pid', 'hwnd', 'width', 'height'))
         if (payload or 'error' in info or info.get('exists') is not True or info.get('foreground') is not True
                 or any(type(value) is not int for value in target) or target != expected):
             raise AgentError('child-session target changed or lost focus')
@@ -438,7 +439,8 @@ class AgentClient:
                   before_send: Callable[[], None] | None = None) -> dict:
         """Submit one Windows input or launch on an already authenticated connection.
 
-        Optionally recheck (session, target_pid, hwnd, width, height) and focus.
+        Optionally recheck (session, pid, hwnd, width, height) and focus.
+        The PID belongs to the process that owns the target window.
         The synchronous callback runs at most once under the connection lock.
         It must return None or raise, without blocking or calling a client.
         Revocation can still prevent the write after authorization is consumed.

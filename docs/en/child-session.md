@@ -133,9 +133,9 @@ connection = client.connection_id
 if connection is None:
     raise RuntimeError("Lost the child session")
 info = client.call("window_info", expected_connection=connection)
-if not info.get("foreground") or not info.get("target_pid"):
+if not info.get("foreground") or not info.get("pid"):
     raise RuntimeError("Cannot verify the foreground window")
-window = (info["session"], info["target_pid"], info["hwnd"], info["width"], info["height"])
+window = (info["session"], info["pid"], info["hwnd"], info["width"], info["height"])
 
 client.call_once("click", params={"x": 10, "y": 20},
                  expected_connection=connection, expected_window=window,
@@ -145,9 +145,10 @@ client.call_once("click", params={"x": 10, "y": 20},
 The client snapshots scalar parameters before waiting for the connection.
 It never connects or retries on this path. With `expected_window` it first
 requests fresh window information on that connection and checks focus, session,
-target process, handle and client size. Older agents without `target_pid` fail
-this check. The `pid` field identifies the agent. Omitting `expected_window`
-skips this observation, for example when launching an application.
+target process, handle and client size. In a `window_info` reply, `pid` identifies
+the process that owns the target window and `agent_pid` identifies the agent.
+If the agent reports no target PID, the check fails before `before_send` runs.
+Omit `expected_window` to skip this observation when launching an application.
 
 After encoding and verifying the agent and elevation policy, the client calls
 `before_send()` at most once under the connection lock. This optional callback

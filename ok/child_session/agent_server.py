@@ -357,7 +357,7 @@ class Agent:
         return result[:limit]
 
     def _identity(self):
-        return {'project': protocol.project_key(self.project_dir), 'pid': os.getpid(), 'instance': self.instance,
+        return {'project': protocol.project_key(self.project_dir), 'agent_pid': os.getpid(), 'instance': self.instance,
                 'session': self.session, 'elevated': self.elevated}
 
     def window_info(self):
@@ -368,7 +368,7 @@ class Agent:
         if hwnd:
             width, height = self.window.client_size(hwnd)
             foreground = win32gui.GetForegroundWindow()
-            info.update(target_pid=win32process.GetWindowThreadProcessId(hwnd)[1],
+            info.update(pid=win32process.GetWindowThreadProcessId(hwnd)[1],
                         title=win32gui.GetWindowText(hwnd), width=width, height=height,
                         foreground=foreground == hwnd,
                         foreground_window=None if foreground == hwnd else {
@@ -574,6 +574,8 @@ class Agent:
         if not isinstance(state, dict) or state.get('token') != self.token:
             return False
         identity = self._identity()
+        # The state file keeps its original PID key.
+        identity['pid'] = identity.pop('agent_pid')
         # Older state files are scoped by their path and omit the project key.
         if 'project' not in state:
             del identity['project']
