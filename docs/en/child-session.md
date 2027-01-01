@@ -96,6 +96,28 @@ retrying. The client does not automatically repeat these commands.
 
 These Windows settings do not apply to the [macOS helper](../macos.md).
 
+### Cancelling a pending Windows command
+
+`AgentClient.invalidate_connection()` revokes the current connection immediately.
+It does not wait for a pending reply. Pending business commands cannot follow
+a replacement connection. New requests may authenticate again. If a command
+depends on an earlier observation, keep the non-null `client.connection_id`
+and pass it as `expected_connection` to `call()` or `request()`. A connection
+identifier alone cannot establish that the task, target window or frame is
+still current. For capture streams use `stream.input_for(packet, max_age=...)`.
+
+The host commits one write after encoding and checking the command, immediately
+before calling `sendall`. Once committed, a command can reach the agent even
+after invalidation returns. A successful input receipt still counts. A missing
+or ambiguous receipt raises `InputOutcomeUnknown` at the client. Never replay
+that input. Legacy unbound interaction methods can log and swallow client
+errors. Use the client directly when an explicit receipt is required.
+
+Release ordinary holds in `finally`. A queued release can reconnect to the same
+verified agent. Bound holds are also cleaned up by the agent on disconnect
+or stream termination. Always start a new stream after losing the input
+connection, including before the first decision is submitted.
+
 ## Native relative mouse input
 
 Use `move_relative_native(dx, dy, *, no_coalesce=False)` on a ChildSession
