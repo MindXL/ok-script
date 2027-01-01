@@ -258,6 +258,15 @@ class AgentClient:
             raise AgentError(f'child-session {cmd} preparation failed') from exc
         return data
 
+    def _prepare_once(self, cmd, params, sock, connection, stream=None, check_local=None):
+        try:
+            data = self._prepare(cmd, params, stream, check_local)
+            self._check_dispatch(sock, connection, stream, params)
+            return data
+        except AgentNotReady:
+            self.close()
+            raise
+
     def _exchange(self, cmd, stream=None, check_local=None, /, **params):
         authorization.check_not_authorizing()
         # Dedicated control and preflight calls bypass request(). Never reconnect
@@ -393,9 +402,8 @@ class AgentClient:
                     if expected_source is not None and (
                             not self.windows_session or self._stream_source() != expected_source):
                         raise AgentNotReady('stream agent changed before command dispatch')
-                    if is_input:
-                        if action == protocol.RELATIVE_MOUSE_COMMAND:
-                            self._require_input_support(action, bound=bound)
+                    if is_input and action == protocol.RELATIVE_MOUSE_COMMAND:
+                        self._require_input_support(action, bound=bound)
                     reply, payload = self._exchange(cmd, **kwargs)
                     break
                 except AgentError as e:
@@ -416,6 +424,12 @@ class AgentClient:
         if (payload or 'error' in info or info.get('exists') is not True or info.get('foreground') is not True
                 or any(type(value) is not int for value in target) or target != expected):
             raise AgentError('child-session target changed or lost focus')
+
+    def _require_connection(self, expected):
+        if (expected is None or self.connection_id is not expected
+                or self._sock is None or self._reader is None or self._agent is None):
+            raise AgentNotReady('expected the original authenticated connection')
+        return self._sock
 
     def call_once(self, cmd: str, /, *, params: Mapping[str, object], expected_connection: object,
                   expected_window: tuple[int, int, int, int, int] | None = None,
@@ -438,18 +452,11 @@ class AgentClient:
             raise AgentError('invalid expected_window')
         values = authorization.snapshot(cmd, params)
         with self._lock:
-            sock = self._sock
-            if (expected_connection is None or self.connection_id is not expected_connection
-                    or sock is None or self._reader is None):
-                raise AgentNotReady('call_once requires the original authenticated connection')
+            sock = self._require_connection(expected_connection)
             try:
                 if expected_window is not None:
                     self._confirm_window(expected_window)
-                data = self._prepare(cmd, values)
-                self._check_dispatch(sock, expected_connection)
-            except AgentNotReady:
-                self.close()
-                raise
+                data = self._prepare_once(cmd, values, sock, expected_connection)
             except (OSError, ValueError) as exc:
                 self.close()
                 raise AgentError('child-session window check failed') from exc
@@ -467,6 +474,10 @@ class AgentClient:
 
     def stream_input(self, stream, packet, expires_ns, action, params, *, check_current):
         """Preflight and submit on the ordinary input socket, without reconnecting mid-action."""
+        return self._stream_input(stream, packet, expires_ns, action, params, check_current)
+
+    def _stream_input(self, stream, packet, expires_ns, action, params, check_current, *,
+                      expected_connection=None, consume=None):
         authorization.check_not_authorizing()
         generation = self._generation
         if not self.windows_session:
@@ -486,7 +497,10 @@ class AgentClient:
         with self._lock:
             try:
                 self._check_generation(generation)
-                self._connect()
+                if expected_connection is None:
+                    self._connect()
+                else:
+                    self._require_connection(expected_connection)
                 if (self._agent != stream._control._agent or self._hello.get('session') != spec.session_id
                         or (spec._source is not None and self._stream_source() != spec._source)):
                     raise StreamStopped('child-session agent changed')
@@ -516,6 +530,20 @@ class AgentClient:
                 raise StreamStopped('stream input connection changed')
             request = dict(action=action, params=params, decision=decision)
             local = check_current.check_local if isinstance(check_current, _TaskInputCheck) else None
+            if expected_connection is not None:
+                if local is None:
+                    raise AgentError('authorized stream input requires a task decision')
+                # All control and business socket probes, serialization, identity
+                # reads and capability checks precede the one-use permit.
+                data = self._prepare_once('stream_input', request, input_socket, expected_connection, stream, local)
+                if consume is not None:
+                    consume()
+                    # Poll only the local stop event here. check_running() on
+                    # StreamClient would read the agent state and policy again.
+                    stream._frames.check_running()
+                    local()
+                result = self._dispatch('stream_input', input_socket, expected_connection, data, stream, request)
+                return self._result(*result)[0]
             try:
                 result = self._exchange('stream_input', stream, local, **request)
                 return self._result(*result)[0]
@@ -703,6 +731,7 @@ class StreamClient:
                 return
 
     def status(self):
+        authorization.check_not_authorizing()
         try:
             return self._query_status()
         finally:

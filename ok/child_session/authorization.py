@@ -3,7 +3,7 @@
 import threading
 from collections.abc import Callable, Mapping
 
-from ok.child_session.protocol import AgentError
+from ok.child_session.protocol import AgentError, RELATIVE_MOUSE_COMMAND, parse_relative_mouse
 
 
 # Required and optional wire fields. Releases must remain available independently
@@ -39,13 +39,23 @@ def authorize(callback: Callable[[], object]) -> None:
         del _local.authorizing
 
 
-def snapshot(cmd: str, params: Mapping[str, object]) -> dict:
+def snapshot(cmd: str, params: Mapping[str, object], *, bound=False) -> dict:
     """Copy only scalar protocol values, so queued work cannot change in place."""
-    if type(cmd) is not str or cmd not in _FIELDS:
-        raise AgentError('unsupported call_once command')
+    if (type(cmd) is not str or (cmd not in _FIELDS and cmd != RELATIVE_MOUSE_COMMAND)
+            or (bound and cmd == 'launch')):
+        raise AgentError('unsupported authorized command')
     if not isinstance(params, Mapping):
-        raise AgentError('call_once params must be a mapping')
+        raise AgentError('authorized command params must be a mapping')
     values = dict(params)
+    if cmd == RELATIVE_MOUSE_COMMAND:
+        values.setdefault('no_coalesce', False)
+        if values.keys() != {'dx', 'dy', 'no_coalesce'}:
+            raise AgentError('invalid native relative mouse fields')
+        try:
+            dx, dy, no_coalesce = parse_relative_mouse(values)
+        except ValueError as exc:
+            raise AgentError(str(exc)) from exc
+        return dict(dx=dx, dy=dy, no_coalesce=no_coalesce)
     required, optional = _FIELDS[cmd]
     if (not all(k in values for k in required) or ('x' in values) != ('y' in values)
             or any(type(k) is not str or k not in required + optional for k in values)):
