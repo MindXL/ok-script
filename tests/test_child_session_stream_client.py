@@ -251,6 +251,115 @@ def test_direct_bound_click_requires_input_capability_on_business_socket(peer):
     assert [r['cmd'] for r in requests()] == ['hello']
 
 
+@pytest.mark.parametrize('capabilities', [None, 'frame_stream_v1', {'frame_stream_v1': True}, ['frame_stream_v1', 1]])
+def test_malformed_stream_capability_cannot_open_control_or_recovery(peer, capabilities):
+    queue, _, _ = peer
+    hello = dict(HELLO, capabilities=capabilities)
+    control = queue(hello, eof=True)
+    business = queue(hello, eof=True)
+    agent = client.AgentClient('project')
+    try:
+        with pytest.raises(protocol.AgentError, match='does not support'):
+            agent.start_stream()
+        with pytest.raises(protocol.AgentError, match='does not support'):
+            agent.recover_frame(StreamSpec(2, 42, 17, 3, 1))
+    finally:
+        agent.close()
+    assert [r['cmd'] for r in control()] == [r['cmd'] for r in business()] == ['hello']
+
+
+@pytest.mark.parametrize('change', ['token', 'instance', 'project', None])
+def test_recovery_pins_source_but_allows_fresh_socket(peer, streaming_agent, change):
+    queue, _, _ = peer
+    owner, hello, window, state, _ = streaming_agent
+    queue(hello, window, STARTED, STOPPED)
+    with owner.start_stream() as stream:
+        spec = stream.spec
+    if change in ('token', 'instance'):
+        state[change] = 'replacement'
+        hello['instance'] = state['instance']
+    project = 'other' if change == 'project' else 'project'
+    hello['project'] = protocol.project_key(project)
+    reader = client.AgentClient(project)
+    requests = queue(hello, (dict(ok=True, w=3, h=1), bytes(range(9))))
+    try:
+        if change:
+            with pytest.raises(client.AgentNotReady):
+                reader.recover_frame(spec)
+        else:
+            assert reader.recover_frame(spec).tobytes() == bytes(range(9))
+    finally:
+        reader.close()
+    sent = requests()
+    assert [r['cmd'] for r in sent] == (['hello'] if change else ['hello', 'stream_recover_frame'])
+    if not change:
+        assert sent[1] == dict(cmd='stream_recover_frame', **protocol.stream_request(spec))
+
+
+@pytest.mark.parametrize('read', ['latest', 'wait_next'])
+def test_source_change_during_read_discards_packet_and_permanently_revokes_stream(peer, streaming_agent, read):
+    queue, frames, _ = peer
+    owner, hello, window, state, _ = streaming_agent
+    control = queue(hello, window, STARTED)
+    invalidated = Mock()
+    with owner.start_stream(on_invalidated=invalidated) as stream:
+        def replace(*args, **kwargs):
+            state['token'] = 'replacement'
+            return FramePacket(stream.spec, 2, 100, 110, 120, Mock())
+
+        getattr(frames, read).side_effect = replace
+        with pytest.raises(StreamStopped):
+            stream.latest() if read == 'latest' else stream.wait_next(timeout=1)
+        state['token'] = 'auth'
+        with pytest.raises(StreamStopped):
+            stream.check_running()
+        invalidated.assert_called_once_with()
+    assert [r['cmd'] for r in control()] == ['hello', 'window_info', 'stream_start']
+
+
+def test_control_reconnect_during_input_guard_cannot_inherit_the_generation(peer, streaming_agent):
+    queue, _, _ = peer
+    agent, hello, window, *_ = streaming_agent
+    queue(hello, window, STARTED)
+    business = queue(hello, window, dict(ok=True))
+    replacement = queue(hello, hello, STOPPED)
+    with agent.start_stream() as stream:
+        def reconnect():
+            stream._control.close()
+            stream._control.call('ping')
+
+        packet = FramePacket(stream.spec, 1, 100, 110, 120, Mock())
+        with pytest.raises(StreamStopped):
+            agent.stream_input(stream, packet, 200, 'click', {}, check_current=reconnect)
+    agent.close()
+    assert [r['cmd'] for r in business()] == ['hello', 'window_info']
+    assert [r['cmd'] for r in replacement()] == ['hello', 'ping']
+
+
+@pytest.mark.parametrize('cmd', ['launch', 'stream_start', 'stream_stop'])
+@pytest.mark.parametrize('reply', [dict(ok=True, unknown=True), dict(ok=True, error='conflict'), {}])
+def test_unconfirmed_side_effect_closes_socket_without_replay(peer, cmd, reply):
+    queue, _, connect = peer
+    requests = queue(HELLO, reply, eof=True)
+    agent = client.AgentClient('project')
+    spec = StreamSpec(2, 42, 17, 3, 1)
+    args = {'launch': dict(path='app.exe'), 'stream_start': protocol.stream_request(spec),
+            'stream_stop': dict(generation=spec.generation.hex())}
+    with pytest.raises(protocol.AgentError):
+        agent.call(cmd, **args[cmd])
+    assert agent.connection_id is None
+    assert connect.call_count == 1
+    assert [r['cmd'] for r in requests()] == ['hello', cmd]
+
+
+def test_oversize_frame_rejected_before_reading_payload():
+    reader = Mock()
+    reader.readline.return_value = b'{"w":1,"h":1,"len":9223372036854775808}\n'
+    with pytest.raises(ValueError, match='payload length'):
+        protocol.read_message(reader)
+    reader.read.assert_not_called()
+
+
 @pytest.mark.parametrize('reply', [
     {'ok': True, 'error': 'rejected'}, {'error': True}, {'ok': True, 'unknown': []},
     ({'ok': True}, b'unexpected'), {'ok': 1}, {'ok': True, 'unknown': True}, {},

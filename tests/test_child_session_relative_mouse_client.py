@@ -43,8 +43,10 @@ def host(monkeypatch):
     monkeypatch.setattr(client, 'time', SimpleNamespace(perf_counter_ns=lambda: 150))
     agent = client.AgentClient('project')
     agent.agent_info = Mock(return_value=dict(pid=5, port=123, session=2, token='auth'))
-    control = SimpleNamespace(_agent=client._AgentIdentity(5, 123, 'auth', 2, True, None), _hello=BOTH)
-    stream = SimpleNamespace(spec=PACKET.spec, _control=control, _input_socket=None)
+    control = SimpleNamespace(_agent=client._AgentIdentity(5, 123, 'auth', 2, True, None), _hello=BOTH,
+                              connection_id=object())
+    stream = SimpleNamespace(spec=PACKET.spec, _control=control, _input_socket=None,
+                             _connection_id=control.connection_id)
     check = Mock()
 
     def submit(action, **params):

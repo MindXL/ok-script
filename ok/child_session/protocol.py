@@ -26,6 +26,8 @@ STREAM_INPUT_CAPABILITY = 'frame_stream_input_v1'
 RELATIVE_MOUSE_CAPABILITY = 'relative_mouse_v1'
 RELATIVE_MOUSE_COMMAND = 'move_relative_native'
 STREAM_IDLE_TIMEOUT = 10
+# The largest supported on-demand macOS BGR frame also covers a Windows stream slot.
+MAX_FRAME_BYTES = 8192 * 8192 * 3
 RELEASE_COMMANDS = frozenset({'key_up', 'mouse_up'})
 INPUT_COMMANDS = RELEASE_COMMANDS | {'click', 'mouse_down', 'move', 'move_relative', 'scroll',
                                     'swipe', 'key_down', 'send_key', 'input_text', RELATIVE_MOUSE_COMMAND}
@@ -257,14 +259,14 @@ def parse_message_line(line: bytes) -> dict:
     return message
 
 
-def read_message(reader, *, allow_payload=True):
+def read_message(reader, *, allow_payload=True, max_payload=MAX_FRAME_BYTES):
     """Read one reply from a binary file object; returns ``(message, payload)``."""
     line = reader.readline()
     if not line:
         raise ConnectionError('agent closed the connection')
     message = parse_message_line(line)
     length = message.get('len', 0)
-    if type(length) is not int or length < 0 or (length and not allow_payload):
+    if type(length) is not int or not 0 <= length <= max_payload or (length and not allow_payload):
         raise ValueError('invalid agent payload length')
     payload = b''
     while len(payload) < length:

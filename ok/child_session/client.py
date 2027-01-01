@@ -1,5 +1,7 @@
 """Host-side client for the child-session agent."""
 
+import hashlib
+import json
 import socket
 import threading
 import time
@@ -9,7 +11,7 @@ import numpy as np
 
 from ok.child_session import protocol
 from ok.child_session.protocol import AgentError, InputOutcomeUnknown
-from ok.child_session.stream import FrameStream, StaleDecision, StreamError, StreamSpec, StreamStopped
+from ok.child_session.stream import MAX_PAYLOAD, FrameStream, StaleDecision, StreamError, StreamSpec, StreamStopped
 from ok.util.handler import ExitEvent
 from ok.util.logger import Logger
 
@@ -19,6 +21,7 @@ CONNECT_TIMEOUT = 3
 CALL_TIMEOUT = 15
 STREAM_CALL_TIMEOUT = 3
 HEARTBEAT_INTERVAL = protocol.STREAM_IDLE_TIMEOUT / 4
+_STREAM_COMMANDS = frozenset({'stream_start', 'stream_status', 'stream_stop', 'stream_recover_frame', 'stream_input'})
 
 
 def _relative_mouse_params(params):
@@ -92,16 +95,22 @@ class AgentClient:
         info = self.agent_info()
         if (not isinstance(info, dict) or type(info.get('port')) is not int or not 0 < info['port'] <= 65535
                 or type(info.get('pid')) is not int or info['pid'] <= 0 or type(info.get('session')) is not int
-                or not isinstance(info.get('token'), str) or not info['token']):
+                or not isinstance(info.get('token'), str) or not info['token']
+                or ('instance' in info and (not isinstance(info['instance'], str) or not info['instance']))
+                or ('project' in info and info['project'] != protocol.project_key(self.project_dir))):
             return None
         return _AgentIdentity(info['pid'], info['port'], info['token'], info['session'],
                               host.settings().get('elevate', True) is not False, info.get('instance'))
 
     def _validate_status(self, reply, identity, *, window=False):
         from ok.child_session import win_api
+        hello = self._hello
         session = win_api.child_session_id()
-        if (session != identity.session or self._identity() != identity
-                or not isinstance(reply, dict) or reply.get('instance') != identity.instance):
+        if (type(session) is not int or session != identity.session or self._identity() != identity
+                or not isinstance(reply, dict) or reply.get('instance') != identity.instance
+                or (identity.instance is not None and ('project' not in reply or 'pid' not in reply))
+                or reply.get('unknown', False) is not False
+                or (hello is not None and reply.get('elevated') is not hello.get('elevated'))):
             raise AgentNotReady('child session, agent or elevation requirement changed')
         issue = protocol.agent_issue(reply, session, self.project_dir, identity.require_admin,
                                      pid=identity.pid, window=window)
@@ -123,6 +132,7 @@ class AgentClient:
             raise AgentError('child-session agent is not running')
         if self._sock is not None and self._agent == identity:
             if win_api.child_session_id() != identity.session:
+                self.close()
                 raise AgentNotReady('Windows child session changed')
             return
         self.close()
@@ -145,31 +155,84 @@ class AgentClient:
         logger.info(f'connected to child-session agent pid={identity.pid} session={identity.session} '
                     f'elevated={reply.get("elevated")}')
 
+    def _check_agent(self):
+        identity = self._agent
+        if identity is None or self.connection_id is None or self._sock is None:
+            raise AgentNotReady('missing authenticated agent identity')
+        self._validate_status(self._hello, identity)
+
+    def _supports(self, capability):
+        capabilities = (self._hello or {}).get('capabilities')
+        return (isinstance(capabilities, list) and all(isinstance(item, str) for item in capabilities)
+                and capability in capabilities)
+
+    def _stream_source(self):
+        # A spec may outlive its socket or be passed to a second client. Never
+        # copy the authentication token into a packet, log or recovery request.
+        agent = self._agent
+        fields = (protocol.project_key(self.project_dir), agent.session, agent.pid, agent.port, agent.instance,
+                  agent.token, agent.require_admin, self._hello['elevated'])
+        return hashlib.sha256(json.dumps(fields).encode()).digest()
+
+    def _authorize(self, cmd, params):
+        if self.windows_session:
+            self._check_agent()
+        if cmd == protocol.RELATIVE_MOUSE_COMMAND:
+            self._require_input_support(cmd, bound=False)
+        if cmd not in _STREAM_COMMANDS:
+            return
+        if not self.windows_session or not self._supports(protocol.STREAM_CAPABILITY):
+            raise AgentError('agent does not support frame streaming')
+        if cmd == 'stream_input':
+            self._require_input_support(params.get('action'), bound=True)
+            params = params.get('decision')
+        if cmd in ('stream_start', 'stream_recover_frame', 'stream_input') and (
+                not isinstance(params, dict) or type(params.get('session_id')) is not int
+                or params['session_id'] != self._agent.session):
+            raise AgentNotReady('stream belongs to a different Windows session')
+
     def _exchange(self, cmd, **kwargs):
-        protocol.send_message(self._sock, dict(kwargs, cmd=cmd))
-        reply, payload = protocol.read_message(self._reader, allow_payload=cmd in ('frame', 'stream_recover_frame'))
-        if self.windows_session and cmd == 'window_info' and self._agent is not None:
-            # Older streaming agents report the window PID but no agent PID.
-            capabilities = self._hello.get('capabilities')
-            if (self._agent.instance is None and 'project' not in reply and 'target_pid' not in reply
-                    and 'pid' in reply and isinstance(capabilities, list) and protocol.STREAM_CAPABILITY in capabilities):
-                reply['target_pid'] = reply.pop('pid')
+        # Dedicated control and preflight calls bypass request(). Never reconnect
+        # here: this particular socket authenticated the command and its reply.
+        try:
+            if cmd != 'hello':
+                self._authorize(cmd, kwargs)
+            protocol.send_message(self._sock, dict(kwargs, cmd=cmd))
+            if cmd == 'stream_recover_frame':
+                reply, payload = protocol.read_message(self._reader, max_payload=MAX_PAYLOAD)
+            else:
+                reply, payload = protocol.read_message(self._reader, allow_payload=cmd == 'frame')
+            if self.windows_session and cmd in ('ping', 'window_info'):
+                # Older streaming agents report the window PID but no agent PID.
+                if (cmd == 'window_info' and self._agent.instance is None and 'project' not in reply
+                        and 'target_pid' not in reply and 'pid' in reply and self._supports(protocol.STREAM_CAPABILITY)):
+                    reply['target_pid'] = reply.pop('pid')
+                self._validate_status(reply, self._agent, window=cmd == 'window_info')
+            elif self.windows_session and cmd in ('frame', 'stream_recover_frame', 'stream_start', 'stream_status'):
+                self._check_agent()
+            if cmd in ('launch', 'stream_start', 'stream_status', 'stream_stop') and (
+                    reply.get('unknown', False) is not False or (reply.get('ok') is True and 'error' in reply)
+                    or (reply.get('ok') is not True and not reply.get('error'))):
+                self.close()
+                raise AgentError(f'unconfirmed {cmd} response')
+        except AgentNotReady:
+            self.close()
+            raise
         return reply, payload
 
     def _require_input_support(self, action, *, bound):
         # Only the hello on this input socket authorizes actions, even if the
         # stream's control socket or an earlier connection advertised more.
-        capabilities = self._hello.get('capabilities')
-        if not isinstance(capabilities, list):
-            capabilities = ()
-        if bound and protocol.STREAM_INPUT_CAPABILITY not in capabilities:
+        if bound and not self._supports(protocol.STREAM_INPUT_CAPABILITY):
             raise AgentError('agent does not support decision-bound input')
         if action == protocol.RELATIVE_MOUSE_COMMAND and (
-                self._hello.get('ok') is not True or protocol.RELATIVE_MOUSE_CAPABILITY not in capabilities):
+                not self.windows_session or not self._supports(protocol.RELATIVE_MOUSE_CAPABILITY)):
             raise AgentError(f'agent does not support {protocol.RELATIVE_MOUSE_CAPABILITY}')
 
-    def request(self, cmd: str, *, expected_connection=None, **kwargs):
+    def request(self, cmd: str, *, expected_connection=None, expected_source=None, **kwargs):
         """Send one command; returns ``(reply, payload)``. Raises AgentError."""
+        if not self.windows_session and cmd in _STREAM_COMMANDS:
+            raise AgentError('macOS child agent does not support frame streaming')
         # A failed write or missing reply does not tell us whether the agent acted.
         attempts = self.attempts if cmd in ('ping', 'window_info', 'top_windows', 'frame') else 1
         with self._lock:
@@ -187,15 +250,14 @@ class AgentClient:
                     self._connect()
                     if expected_connection is not None and self.connection_id is not expected_connection:
                         raise AgentNotReady('child-session connection changed before command dispatch')
+                    if expected_source is not None and (
+                            not self.windows_session or self._stream_source() != expected_source):
+                        raise AgentNotReady('stream agent changed before command dispatch')
                     if is_input:
                         if action == protocol.RELATIVE_MOUSE_COMMAND:
                             self._require_input_support(action, bound=bound)
                         return self._input_once(cmd, **kwargs)
                     reply, payload = self._exchange(cmd, **kwargs)
-                    if self.windows_session and cmd in ('ping', 'window_info'):
-                        if self._agent is None:
-                            raise AgentNotReady('missing authenticated agent identity')
-                        self._validate_status(reply, self._agent, window=cmd == 'window_info')
                     break
                 except AgentError as e:
                     if isinstance(e, AgentNotReady):
@@ -239,6 +301,8 @@ class AgentClient:
 
     def stream_input(self, stream, packet, expires_ns, action, params, *, check_current):
         """Preflight and submit on the ordinary input socket, without reconnecting mid-action."""
+        if not self.windows_session:
+            raise AgentError('macOS child agent does not support frame streaming')
         release = action in protocol.RELEASE_COMMANDS
         if action not in protocol.INPUT_COMMANDS:
             raise ValueError('invalid stream input command')
@@ -251,7 +315,8 @@ class AgentClient:
         with self._lock:
             try:
                 self._connect()
-                if (self._agent != stream._control._agent or self._hello.get('session') != spec.session_id):
+                if (self._agent != stream._control._agent or self._hello.get('session') != spec.session_id
+                        or (spec._source is not None and self._stream_source() != spec._source)):
                     raise StreamStopped('child-session agent changed')
                 self._require_input_support(action, bound=True)
                 if stream._input_socket is not None and stream._input_socket is not self._sock:
@@ -259,11 +324,14 @@ class AgentClient:
                 input_socket = self._sock
                 if not release:
                     # ChildSessionWindow.info() can be cached for a second.
-                    window, _ = self._exchange('window_info')
-                    if (not window.get('exists') or not window.get('foreground')
-                            or window.get('session') != spec.session_id or window.get('target_pid') != spec.pid
-                            or window.get('hwnd') != spec.hwnd or window.get('width') != spec.width
-                            or window.get('height') != spec.height):
+                    try:
+                        window, _ = self._exchange('window_info')
+                    except AgentNotReady as exc:
+                        raise StreamStopped('stream agent changed during preflight') from exc
+                    target = (window.get('target_pid'), window.get('hwnd'), window.get('width'), window.get('height'))
+                    if (window.get('exists') is not True or window.get('foreground') is not True
+                            or any(type(value) is not int for value in target)
+                            or target != (spec.pid, spec.hwnd, spec.width, spec.height)):
                         raise StreamStopped('stream target changed or lost focus')
             except (OSError, ValueError) as exc:
                 self.close()
@@ -271,7 +339,8 @@ class AgentClient:
             # The task may have been paused or replaced while queued on this
             # connection or during the target query. Never hold a frame mutex.
             check_current()
-            if self._sock is not input_socket:
+            if (self._sock is not input_socket or self._agent != stream._control._agent
+                    or stream._control.connection_id is not stream._connection_id):
                 raise StreamStopped('stream input connection changed')
             if not release and not packet.capture_ns <= time.perf_counter_ns() < expires_ns:
                 raise StaleDecision('decision frame expired')
@@ -302,12 +371,19 @@ class AgentClient:
         reply, payload = self.request('frame')
         if not payload:
             return None
-        return np.frombuffer(payload, np.uint8).reshape(reply['h'], reply['w'], 3)
+        w, h = reply.get('w'), reply.get('h')
+        if (type(w) is not int or type(h) is not int or w <= 0 or h <= 0 or len(payload) != w * h * 3
+                or reply.get('ok', True) is not True or reply.get('unknown', False) is not False):
+            raise AgentError('invalid child frame dimensions or length')
+        return np.frombuffer(payload, np.uint8).reshape(h, w, 3)
 
     def recover_frame(self, spec: StreamSpec):
         """One fresh on-demand capture, only after the named writer has exited."""
-        reply, payload = self.request('stream_recover_frame', **protocol.stream_request(spec))
-        if (reply.get('ok') is not True or reply.get('w') != spec.width or reply.get('h') != spec.height
+        reply, payload = self.request('stream_recover_frame', expected_source=spec._source,
+                                      **protocol.stream_request(spec))
+        if (reply.get('ok') is not True or reply.get('unknown', False) is not False
+                or type(reply.get('w')) is not int or type(reply.get('h')) is not int
+                or reply['w'] != spec.width or reply['h'] != spec.height
                 or len(payload) != spec.payload_size):
             raise StreamStopped('could not recover a fresh frame for the original target')
         return np.frombuffer(payload, np.uint8).reshape(spec.height, spec.width, 3)
@@ -340,6 +416,7 @@ class StreamClient:
 
     def __init__(self, project_dir, first_frame_timeout, *, on_invalidated=None, cancelled=None):
         self._control = AgentClient(project_dir)
+        self._connection_id = None
         # Bind at the first guarded action. The device owns the socket.
         self._input_socket = None
         self._closed = threading.Event()
@@ -367,17 +444,18 @@ class StreamClient:
             self._control._connect(timeout=STREAM_CALL_TIMEOUT)
         except (OSError, ValueError) as e:
             raise AgentError('stream handshake failed') from e
+        self._connection_id = self._control.connection_id
         hello = self._control._hello
-        if protocol.STREAM_CAPABILITY not in (hello.get('capabilities') or ()):
+        if not self._control._supports(protocol.STREAM_CAPABILITY):
             raise AgentError('child-session agent does not support frame streaming')
         check_cancelled()
         window = self._call('window_info')
-        if (not window.get('exists') or not window.get('foreground')
+        if (window.get('exists') is not True or window.get('foreground') is not True
                 or window.get('session') != hello.get('session')):
             raise AgentError('stream requires a foreground game window in the agent session')
         try:
             self.spec = StreamSpec(window.get('session'), window.get('target_pid'), window.get('hwnd'),
-                                   window.get('width'), window.get('height'))
+                                   window.get('width'), window.get('height'), _source=self._control._stream_source())
         except ValueError as e:
             raise AgentError('invalid stream target') from e
         check_cancelled()
@@ -418,6 +496,8 @@ class StreamClient:
             raise StreamError('timed out waiting for the first frame')
 
     def _call(self, cmd, **kwargs):
+        if self._control.connection_id is not self._connection_id:
+            raise AgentNotReady('stream control connection changed')
         try:
             reply, _ = self._control._exchange(cmd, **kwargs)
         except (OSError, ValueError) as e:
@@ -469,17 +549,36 @@ class StreamClient:
             except Exception as error:
                 logger.error(f'stream invalidation callback failed: {type(error).__name__}')
 
-    def check_running(self):
-        """Check the local stop event without a control round trip."""
+    def _check_source(self):
+        # No socket I/O or frame mutex here. A caller may be serving a cached
+        # observation between heartbeats, or have just woken from a long wait.
         if self._closed.is_set():
             raise StreamStopped('stream closed')
+        try:
+            self._control._check_agent()
+            if self._control.connection_id is not self._connection_id:
+                raise AgentNotReady('stream control connection changed')
+        except AgentNotReady as exc:
+            with self._control._lock:
+                self._revoke()
+            self._notify_invalidated()
+            raise StreamStopped(str(exc)) from exc
+
+    def check_running(self):
+        """Check the current agent and local stop event without a control round trip."""
+        self._check_source()
         self._frames.check_running()
 
     def latest(self):
-        return self._frames.latest()
+        packet = self._frames.latest()
+        self._check_source()
+        return packet
 
     def wait_next(self, after_seq=None, min_capture_ns=None, *, timeout):
-        return self._frames.wait_next(after_seq, min_capture_ns, timeout=timeout)
+        self._check_source()
+        packet = self._frames.wait_next(after_seq, min_capture_ns, timeout=timeout)
+        self._check_source()
+        return packet
 
     def _revoke(self):
         self._closed.set()
