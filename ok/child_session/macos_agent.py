@@ -52,10 +52,12 @@ class MacOSAgentClient(AgentClient):
             self._reader = sock.makefile("rb")
             protocol.send_message(sock, dict(self.target, cmd="hello", version=protocol.PROTOCOL_VERSION))
             reply, _ = protocol.read_message(self._reader, allow_payload=False)
-            if not reply.get("ok") or reply.get("platform") != "darwin":
+            capabilities = reply.get("capabilities", [])
+            if (reply.get("ok") is not True or reply.get("platform") != "darwin" or "error" in reply
+                    or not isinstance(capabilities, list) or not all(isinstance(c, str) for c in capabilities)):
                 raise AgentError(reply.get("error") or "invalid child agent handshake")
             self._hello = reply
-            self.capabilities = frozenset(reply.get("capabilities", ()))
+            self.capabilities = frozenset(capabilities)
             self.connection_id = object()
         except Exception:
             self.close()
@@ -70,12 +72,18 @@ class MacOSAgentClient(AgentClient):
         # The inherited stream client would open a separate Windows TCP connection.
         raise AgentError("macOS child agent does not support frame streaming")
 
+    def _authorize(self, cmd, params):
+        if cmd == "quit_game" and cmd not in self.capabilities:
+            raise AgentError("macOS child agent does not support quit_game")
+        super()._authorize(cmd, params)
+
     def quit_game(self):
         """Only request a graceful quit of the bound target, never kill a local fallback."""
         with self._lock:
             if self._sock is None or "quit_game" not in self.capabilities:
                 return False
-            return bool((self.try_call("quit_game") or {}).get("ok"))
+            reply = self.try_call("quit_game") or {}
+            return reply.get("ok") is True and reply.get("unknown", False) is False
 
     def frame(self):
         reply, payload = self.request("frame")

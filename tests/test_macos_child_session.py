@@ -24,6 +24,25 @@ def test_target_required(tmp_path):
         MacOSAgentClient(dict(socket_path=str(tmp_path / "agent.sock"), agent_uid=502), {})
 
 
+def test_stream_entry_points_do_not_open_a_windows_or_unix_connection(tmp_path, monkeypatch):
+    from ok.child_session.stream import StreamSpec
+
+    agent = client(tmp_path)
+    connect = Mock(side_effect=AssertionError("unexpected connection"))
+    monkeypatch.setattr(agent, "_connect", connect)
+    monkeypatch.setattr(socket, "create_connection", connect)
+    with pytest.raises(AgentError, match="frame streaming"):
+        agent.start_stream(first_frame_timeout=1, on_invalidated=Mock(), cancelled=None)
+    with pytest.raises(AgentError, match="frame streaming"):
+        agent.recover_frame(StreamSpec(2, 3, 4, 1, 1))
+    with pytest.raises(AgentError, match="frame streaming"):
+        agent.stream_input(None, None, 100, "click", {}, check_current=Mock())
+    for cmd in ("stream_start", "stream_stop", "stream_status", "stream_input"):
+        with pytest.raises(AgentError, match="frame streaming"):
+            agent.request(cmd)
+    connect.assert_not_called()
+
+
 def test_swift_status_and_lost_input_reply_on_shared_transport(tmp_path, monkeypatch):
     import ok.child_session as package
     import ok.child_session.macos_agent as module
@@ -65,6 +84,8 @@ def test_swift_status_and_lost_input_reply_on_shared_transport(tmp_path, monkeyp
         assert agent.try_call("ping") == {"ok": True}
         assert agent.connection_id is not None and agent.connection_id is not connection
         assert not agent.quit_game()
+        with pytest.raises(AgentError, match="quit_game"):
+            agent.call("quit_game")
         agent.close()
 
 
