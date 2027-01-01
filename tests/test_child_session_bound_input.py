@@ -192,6 +192,41 @@ def test_failed_modifier_cleanup_blocks_a_different_generation(inputs):
     assert [call.args[0] for call in device.keyboard.release.call_args_list] == ['ctrl', 'ctrl', 'ctrl', 'a']
 
 
+@pytest.mark.parametrize('action,key,controller', [('key_down', 'a', 'keyboard'), ('click', 'right', 'mouse')])
+def test_uncertain_ordinary_press_survives_stream_cleanup_until_shutdown(inputs, action, key, controller):
+    dispatcher, worker, device = inputs
+    driver = getattr(device, controller)
+    driver.press.side_effect = OSError('driver failed after submission')
+    try:
+        reply = dispatcher.ordinary(4, action, dict(key=key))
+    finally:
+        device.bring_to_front.reset_mock()
+    assert reply.get('unknown') is True and dispatcher.busy()
+    assert dispatcher.release(worker=worker) is None
+    assert dispatcher.release(connection=object()) is None
+    driver.release.assert_not_called()
+    dispatcher.release().join(1)
+    driver.release.assert_called_once_with(*driver.press.call_args.args)
+    assert not dispatcher.busy()
+
+
+def test_ordinary_modifier_cannot_be_released_by_a_stream_or_its_disconnect(inputs):
+    dispatcher, worker, device = inputs
+    device._keyboard_module.Key = {'ctrl_l': 'ctrl_l'}
+    try:
+        assert dispatcher.ordinary(4, 'key_down', dict(key='lctrl'))['ok']
+    finally:
+        device.bring_to_front.reset_mock()
+    connection = object()
+    assert dispatcher.bound(request(worker, 'key_down', key='a'), connection)['ok']
+    assert dispatcher.bound(request(worker, 'key_up', key='ctrl_l'), connection)['ok']
+    dispatcher.release(connection=connection).join(1)
+    device.keyboard.release.assert_called_once_with('a')
+    assert dispatcher.busy()
+    assert dispatcher.ordinary(4, 'key_up', dict(key='ctrl_l'))['ok']
+    assert not dispatcher.busy()
+
+
 def test_stop_during_press_schedules_cleanup_without_blocking(inputs):
     dispatcher, worker, device = inputs
     entered, resume = threading.Event(), threading.Event()

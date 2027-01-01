@@ -43,6 +43,18 @@ def child_task(server, development):
     manager.capture_method.close()
 
 
+def test_mcp_rejects_ordinary_agent_before_task_reset(child_task):
+    dev, agent = child_task
+    agent.elevated = False
+    path = write_task(dev.root)
+    result = wait_run(dev.runner, dev.runner.run_task(str(path))['run_id'])
+    assert result['state'] == 'failed'
+    assert dev.app.events == ['cleanup']
+    assert dev.executor.exclusive_owner is None
+    agent.legacy.do_get_frame_wait.assert_not_called()
+    assert agent._worker is None
+
+
 def test_stream_observation_and_return_to_on_demand(child_task):
     require_global_mapping()
     dev, agent = child_task
@@ -143,10 +155,17 @@ assert self.next_frame() is not None
     assert agent.legacy.do_get_frame_wait.call_count == 2
 
 
-def test_stopped_generation_cannot_supply_cached_screenshots_between_heartbeats(child_task, monkeypatch):
+@pytest.mark.parametrize('revocation', ['stop', 'elevation', 'replacement'])
+def test_stopped_generation_cannot_supply_cached_screenshots_between_heartbeats(child_task, monkeypatch, revocation):
+    from ok.child_session import host, recovery
+    from ok.child_session.client import AgentClient
+
     require_global_mapping()
     dev, agent = child_task
     monkeypatch.setattr('ok.child_session.client.HEARTBEAT_INTERVAL', 60)
+    if revocation == 'elevation':
+        agent.elevated = False
+        monkeypatch.setattr(host, 'settings', lambda: {'elevate': False})
     dev.app.publish(1)
     run = dev.runner.run_code("""
 from ok.child_session.stream import StreamStopped
@@ -165,7 +184,15 @@ with self.capture_stream() as stream:
     try:
         assert dev.app.started.wait(2), dev.runner.get_run_status(run['run_id'])
         assert dev.executor.get_frame_snapshot() is not None
-        assert agent._worker.stop()
+        with pytest.raises(recovery.AgentBusy):
+            recovery.require_idle(dev.executor)
+        if revocation == 'stop':
+            assert agent._worker.stop()
+        elif revocation == 'elevation':
+            monkeypatch.setattr(host, 'settings', lambda: {'elevate': True})
+        else:
+            state = dev.executor.device_manager.capture_method.client.agent_info()
+            monkeypatch.setattr(AgentClient, 'agent_info', lambda self: dict(state, instance='replacement'))
         with pytest.raises(RuntimeError, match='No target frame'):
             dev.runner.screenshot()
         assert dev.executor.nullable_frame() is None
@@ -173,6 +200,7 @@ with self.capture_stream() as stream:
         dev.app.release.set()
     result = wait_run(dev.runner, run['run_id'])
     assert result['state'] == 'succeeded', result
+    assert dev.executor.exclusive_owner is None
     agent.legacy.do_get_frame_wait.assert_not_called()
 
 
@@ -208,6 +236,37 @@ with self.capture_stream(first_frame_timeout=10) as stream:
     assert not agent._worker.thread.is_alive()
     assert dev.executor.get_frame_snapshot() is None
     assert dev.executor.exclusive_owner is None
+
+
+def test_session_invalidation_wakes_mcp_reader_and_clears_snapshots(child_task):
+    require_global_mapping()
+    from ok.device.DeviceManager import DeviceManager
+
+    dev, agent = child_task
+    executor = dev.executor
+    manager = DeviceManager.__new__(DeviceManager)
+    manager.capture_method, manager.interaction = executor.method, executor.interaction
+    manager._child_session_client = manager.capture_method.client
+    manager.executor = executor
+    executor.device_manager = manager
+    dev.app.publish(1)
+    run = dev.runner.run_code("""
+with self.capture_stream() as stream:
+    self._app.publish(2)
+    assert stream.wait_next(timeout=2).seq == 2
+    self._app.started.set()
+    stream.wait_next(timeout=10)
+""")
+    assert dev.app.started.wait(2)
+    assert executor.get_frame_snapshot() is not None
+    manager.invalidate_child_session()
+    assert executor.get_frame_snapshot() is None
+    result = wait_run(dev.runner, run['run_id'])
+    assert result['state'] == 'failed' and 'StreamStopped' in result['error'], result
+    assert executor.exclusive_owner is None
+    agent._worker.thread.join(2)
+    assert not agent._worker.thread.is_alive()
+    assert manager.child_session_client().call('ping')['ok']
 
 
 def test_leaked_stream_is_revoked_before_failed_task_cleanup(child_task):

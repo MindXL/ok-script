@@ -38,7 +38,7 @@ def test_requires_existing_same_user_child(bench, monkeypatch, change):
 
 
 @pytest.mark.parametrize('field,value', [
-    ('pid', 9), ('hwnd', 8), ('session', 7), ('width', 50), ('height', 4),
+    ('pid', 9), ('target_pid', 9), ('hwnd', 8), ('session', 7), ('width', 50), ('height', 4),
     ('foreground', False), ('window_class', 'other'), ('sampled_ns', 99), ('sampled_ns', 201),
     ('focus_lost', 1), ('cursor', None), ('stop', True), ('inputs', 1),
 ])
@@ -46,6 +46,8 @@ def test_group_stops_before_submission_on_changed_target_or_clock(bench, monkeyp
     target = dict(pid=3, hwnd=4, width=1280, height=720, inputs=0)
     state = dict(**target, foreground=True, stop=False, sampled_ns=150, mouse=dict(focus_lost=0, cursor=[100, 200]))
     info = dict(**target, foreground=True, session=2, window_class=bench.WINDOW_CLASS)
+    if field == 'target_pid':
+        info.update(project='agent', target_pid=target['pid'])
     del info['inputs']  # Only the independent window reports F8 count.
     if field in info:
         info[field] = value

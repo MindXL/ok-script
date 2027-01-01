@@ -77,6 +77,25 @@ def assert_empty(executor):
     assert executor.get_frame_snapshot() is None
 
 
+def test_stopping_a_child_task_does_not_resume_the_paused_queue(running):
+    task, executor, _, _ = running
+    executor.pause()
+    task.disable()
+    task.unpause()
+    assert executor.paused and not task.paused
+
+
+@pytest.mark.parametrize('trigger', [False, True])
+def test_task_rechecks_windows_agent_on_dispatch(running, trigger):
+    _, executor, client, _ = running
+    client.windows_session = True
+    client.call.side_effect = AgentError('agent no longer ready')
+    with pytest.raises(AgentError, match='no longer ready'):
+        executor._prepare_task_for_run(trigger)
+    client.call.assert_called_once_with('ping')
+    client.frame.assert_not_called()
+
+
 def test_queued_and_ordinary_tasks_never_request_a_stream(runtime):
     executor, client, app = runtime
     task = BaseTask(executor, app)
@@ -360,6 +379,43 @@ def test_replacement_during_publication_rejects_the_in_flight_packet(running):
             task.next_frame()
     executor.blur_overlay_processor.next_frame.assert_called_once()
     client.frame.assert_not_called()
+
+
+@pytest.mark.parametrize('boundary', ['disconnect', 'pause', 'replacement', 'finish'])
+def test_closed_context_cannot_recover_across_a_lifecycle_change(running, boundary):
+    task, executor, client, app = running
+    manager = DeviceManager.__new__(DeviceManager)
+    manager.capture_method, manager.interaction = executor.method, executor.interaction
+    manager.executor = executor
+    manager._child_session_client = client
+    executor.device_manager = manager
+    with task.capture_stream() as old:
+        app.publish(2)
+        packet = old.wait_next(timeout=0)
+        bound = old.input_for(packet, max_age=1)
+    client.recover_frame.return_value = pattern(3)
+    assert old.recover_frame() is client.recover_frame.return_value
+    assert executor.get_frame_snapshot() is not None
+    if boundary == 'pause':
+        executor.pause()
+        task.unpause()
+    elif boundary == 'replacement':
+        manager.capture_method = None
+    elif boundary == 'finish':
+        executor._finish_capture_stream()
+    else:
+        manager.invalidate_child_session()
+    assert_empty(executor)
+    with pytest.raises(StreamStopped):
+        old.recover_frame()
+    client.recover_frame.assert_called_once()
+    if boundary in ('disconnect', 'pause'):
+        with task.capture_stream() as fresh:
+            app.publish(2)
+            assert fresh.wait_next(timeout=0) is not packet
+            with pytest.raises(StreamStopped):
+                bound.click(1, 2)
+            client.stream_input.assert_not_called()
 
 
 def test_in_flight_on_demand_frame_cannot_repopulate_cache_after_stream(running):

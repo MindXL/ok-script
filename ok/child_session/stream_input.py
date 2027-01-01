@@ -61,10 +61,11 @@ def _button(action, key):
 
 @dataclass
 class _Hold:
-    worker: object
-    connection: object
+    hwnd: int
     release: str
     key: str
+    worker: object = None
+    connection: object = None
 
 
 class _Guard:
@@ -84,6 +85,18 @@ class AgentInputs:
         self.agent = agent
         self._lock = threading.Lock()
         self._held = {}
+        self._cleanup_lock = threading.Lock()
+        self._pending_cleanup = 0
+
+    def busy(self):
+        """Never queue a retirement check behind a driver or a pending release."""
+        if not self._lock.acquire(blocking=False):
+            return True
+        try:
+            with self._cleanup_lock:
+                return bool(self._held or self._pending_cleanup)
+        finally:
+            self._lock.release()
 
     def front(self, hwnd):
         with self._lock:
@@ -113,10 +126,30 @@ class AgentInputs:
             with self._lock:
                 return self._guarded(_Guard(check, self._held), hwnd, action, args)
 
+        key = req.get('key', 'left')
+        button = _button(action, key)
+        if action in ('key_down', 'mouse_down') and button is None:
+            return {'error': 'invalid key'}
         with self._lock:
-            getattr(self.agent.input, action)(hwnd, *args)
-            # A legacy press or release supersedes any stream's claim.
-            self._held.pop(_button(action, req.get('key', 'left')), None)
+            # Record the physical effect in the same order as driver calls.
+            # Ordinary holds survive disconnect and never belong to a worker.
+            device = self.agent.input
+            device.pending = None
+            try:
+                getattr(device, action)(hwnd, *args)
+            except Exception:
+                if device.pending is None:
+                    raise
+                up, key = device.pending
+                self._held[_button(up, key)] = _Hold(hwnd, up, key)
+                return {'unknown': True, 'error': 'ordinary input press or release failed'}
+            finally:
+                device.pending = None
+            if action in ('key_down', 'mouse_down'):
+                up = 'key_up' if action == 'key_down' else 'mouse_up'
+                self._held[button] = _Hold(hwnd, up, key)
+            else:
+                self._held.pop(button, None)
             return {'ok': True}
 
     def _guarded(self, guard, hwnd, action, args):
@@ -168,7 +201,7 @@ class AgentInputs:
                 # Expiration, loss of focus and revocation must never veto an
                 # up event. An old generation cannot release a later press.
                 hold = self._held.get(button)
-                if hold and hold.worker.spec == spec:
+                if hold and hold.worker is not None and hold.worker.spec == spec:
                     if not self._release(button, hold):
                         return {'unknown': True, 'error': 'stream input release failed'}
                 return {'ok': True}
@@ -180,7 +213,7 @@ class AgentInputs:
             # Cleanup can still be queued on this lock or the driver may
             # have failed to release a modifier. Do not turn 'a' into Ctrl+A.
             for previous, hold in list(self._held.items()):
-                if hold.worker is not worker and not self._release(previous, hold):
+                if hold.worker is not None and hold.worker is not worker and not self._release(previous, hold):
                     return {'error': 'previous stream input release failed'}
             guard = _Guard(partial(worker.check_input, *decision), self._held)
             try:
@@ -191,21 +224,21 @@ class AgentInputs:
             if reply.get('ok'):
                 if action in ('key_down', 'mouse_down'):
                     release = 'key_up' if action == 'key_down' else 'mouse_up'
-                    self._held[button] = _Hold(worker, connection, release, key)
+                    self._held[button] = _Hold(spec.hwnd, release, key, worker, connection)
                 else:
                     self._held.pop(button, None)
             elif reply.get('unknown'):
                 if guard.pending:
                     up, key = guard.pending
-                    self._held[_button(up, key)] = _Hold(worker, connection, up, key)
+                    self._held[_button(up, key)] = _Hold(spec.hwnd, up, key, worker, connection)
                 self._cleanup(worker, None)
             return reply
 
     def _release(self, button, hold):
         try:
-            getattr(self.agent.input, hold.release)(hold.worker.spec.hwnd, hold.key)
+            getattr(self.agent.input, hold.release)(hold.hwnd, hold.key)
         except Exception as error:
-            self.agent.log(f'stream input release failed: {type(error).__name__}')
+            self.agent.log(f'input release failed: {type(error).__name__}')
             return False
         del self._held[button]
         return True
@@ -224,15 +257,29 @@ class AgentInputs:
         """
         if self._lock.acquire(blocking=False):
             try:
-                if not self._held:
+                if not self._held or ((worker is not None or connection is not None)
+                                      and all(h.worker is None for h in self._held.values())):
                     return
             finally:
                 self._lock.release()
 
+        def done():
+            with self._cleanup_lock:
+                self._pending_cleanup -= 1
+
         def cleanup():
-            with self._lock:
-                self._cleanup(worker, connection)
+            try:
+                with self._lock:
+                    self._cleanup(worker, connection)
+            finally:
+                done()
 
         thread = threading.Thread(target=cleanup, name='ChildSession input release', daemon=True)
-        thread.start()
+        with self._cleanup_lock:
+            self._pending_cleanup += 1
+        try:
+            thread.start()
+        except BaseException:
+            done()
+            raise
         return thread

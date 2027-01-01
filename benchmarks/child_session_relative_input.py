@@ -85,7 +85,8 @@ def checkpoint(folder, child, target, client):
     info = client.call('window_info')
     require(info['session'] == child == win_api.process_session_id(target['pid'])
             and info['window_class'] == WINDOW_CLASS and info['foreground'] and state['foreground']
-            and all(info[k] == state[k] == target[k] for k in ('pid', 'hwnd', 'width', 'height'))
+            and lab.target_pid(info) == state['pid'] == target['pid']
+            and all(info[k] == state[k] == target[k] for k in ('hwnd', 'width', 'height'))
             and state['inputs'] == target['inputs'] == 0 and not state['stop']
             and not state['mouse']['focus_lost'] and state['mouse']['cursor'] is not None,
             'target changed or lost focus')

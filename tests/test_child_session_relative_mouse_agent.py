@@ -26,6 +26,8 @@ def agent(inputs, monkeypatch):
     agent = dispatcher.agent
     agent._inputs = dispatcher
     agent.handle = Agent.handle.__get__(agent)
+    agent._identity = Agent._identity.__get__(agent)
+    agent.project_dir, agent.instance = 'project', 'instance'
     agent.window.hwnd = worker.spec.hwnd
     agent.session, agent.elevated = worker.spec.session_id, False
     agent.pid, agent.foreground = worker.spec.pid, worker.spec.hwnd

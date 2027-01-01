@@ -230,6 +230,7 @@ class DeviceManager:
         previous = getattr(self, '_capture_method', None)
         self._capture_method = capture
         if previous is not capture and isinstance(previous, ChildSessionCaptureMethod):
+            self._invalidate_child_frames(previous)
             self._close_capture(previous)
 
     @capture_method.deleter
@@ -244,10 +245,29 @@ class DeviceManager:
         except Exception as e:
             logger.error(f'capture method close failed: {e}')
 
+    def _invalidate_child_frames(self, capture):
+        executor = getattr(self, 'executor', None)
+        if executor is not None:
+            executor.invalidate_child_capture(capture)
+
+    def invalidate_child_session(self, *, keep_connection=False):
+        """Drop the old Windows session without detaching the selected device."""
+        client = getattr(self, '_child_session_client', None)
+        if client is not None and not keep_connection:
+            client.invalidate_connection()
+        capture = getattr(self, 'capture_method', None)
+        if isinstance(capture, ChildSessionCaptureMethod):
+            self._invalidate_child_frames(capture)
+            try:
+                capture.invalidate_session()
+            except Exception as e:
+                logger.error(f'child session capture cleanup failed: {e}')
+
     def _close_child_capture(self):
         # Do not wait for a queued do_start() to cancel an active or opening stream.
         capture = getattr(self, 'capture_method', None)
         if isinstance(capture, ChildSessionCaptureMethod):
+            self._invalidate_child_frames(capture)
             self._close_capture(capture)
 
     def close(self):
@@ -290,15 +310,17 @@ class DeviceManager:
             if self._child_session_client is not None:
                 self._child_session_client.close()
             return
-        if not getattr(self, '_child_session_started', False):
-            logger.info('child session was not started by this app; leaving it signed in')
-            return
         try:
+            if not getattr(self, '_child_session_started', False):
+                logger.info('child session was not started by this app; leaving it signed in')
+                return
             from ok.child_session import host
             logger.info('signing out the child session')
             host.sign_out_child_session(self.child_session_client())
         except Exception as e:
             logger.error(f'child session sign-out failed: {e}')
+        finally:
+            self.invalidate_child_session()
 
     def select_hwnd(self, exe, hwnd):
         self.config['selected_exe'] = exe

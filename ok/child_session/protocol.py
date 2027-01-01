@@ -16,6 +16,8 @@ import os
 import re
 import socket
 import tempfile
+import time
+from contextlib import contextmanager
 
 PROTOCOL_VERSION = 1
 HOST = '127.0.0.1'
@@ -24,6 +26,8 @@ STREAM_INPUT_CAPABILITY = 'frame_stream_input_v1'
 RELATIVE_MOUSE_CAPABILITY = 'relative_mouse_v1'
 RELATIVE_MOUSE_COMMAND = 'move_relative_native'
 STREAM_IDLE_TIMEOUT = 10
+# The largest supported on-demand macOS BGR frame also covers a Windows stream slot.
+MAX_FRAME_BYTES = 8192 * 8192 * 3
 RELEASE_COMMANDS = frozenset({'key_up', 'mouse_up'})
 INPUT_COMMANDS = RELEASE_COMMANDS | {'click', 'mouse_down', 'move', 'move_relative', 'scroll',
                                     'swipe', 'key_down', 'send_key', 'input_text', RELATIVE_MOUSE_COMMAND}
@@ -91,6 +95,32 @@ def parse_decision(req: dict):
     return spec, seq, capture, expires
 
 
+def agent_identity_issue(reply, session, project, pid=None):
+    """Legacy agents authenticate through the project's state file but omit project and PID."""
+    if type(session) is not int or type(reply.get('session')) is not int or reply['session'] != session:
+        return f'agent does not match child session {session}'
+    if 'project' in reply and reply['project'] != project_key(project):
+        return 'agent belongs to a different project'
+    if 'pid' in reply and (type(reply['pid']) is not int or reply['pid'] <= 0
+                           or (pid is not None and reply['pid'] != pid)):
+        return 'child-session agent instance changed'
+    return None
+
+
+def agent_issue(reply, session, project, elevate, *, pid=None, window=False):
+    """Check a Windows hello, ping or window report. Only window reports may omit ok."""
+    if not isinstance(reply, dict) or reply.get('error') or reply.get('ok', window) is not True:
+        return 'invalid child-session agent response'
+    issue = agent_identity_issue(reply, session, project, pid)
+    if issue:
+        return issue
+    if type(reply.get('elevated')) is not bool:
+        return 'invalid child-session agent elevation'
+    if elevate is not False and not reply['elevated']:
+        return f'agent in session {session} lacks required admin rights'
+    return None
+
+
 def state_dir() -> str:
     base = os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()
     path = os.path.join(base, 'ok-script', 'child_session')
@@ -109,6 +139,51 @@ def agent_file(project_dir: str) -> str:
 
 def config_file(project_dir: str) -> str:
     return os.path.join(state_dir(), f'{project_key(project_dir)}.config.json')
+
+
+def config_lock(project_dir: str):
+    """Serialize host config replacement with agent admission across Windows sessions.
+
+    Lock a stable sibling file because the config itself is atomically replaced.
+    Closing the handle releases the byte lock, including on process exit.
+    """
+    return _file_lock(config_file(project_dir) + '.lock', 0.25, 0.005)
+
+
+def launch_lock(project_dir: str, session: int):
+    """Coordinate the two launchers without blocking agent admission or config writes."""
+    return _file_lock(os.path.join(state_dir(), f'{project_key(project_dir)}.{session}.launch.lock'), 45, 0.1)
+
+
+def wait_for_publication(project_dir, session, cancelled=None):
+    """Give a scheduled process time to publish before another launcher requests UAC.
+
+    This only coalesces launch requests. A live handshake still decides readiness.
+    """
+    path = agent_file(project_dir)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not (cancelled and cancelled()):
+        state = read_json(path)
+        if isinstance(state, dict) and state.get('session') == session and state.get('elevated') is True:
+            return
+        time.sleep(0.1)
+
+
+@contextmanager
+def _file_lock(path, timeout, interval):
+    import msvcrt
+    with open(path, 'a+b') as lock:
+        lock.seek(0)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(interval)
+        yield
 
 
 def read_json(path: str):
@@ -184,14 +259,14 @@ def parse_message_line(line: bytes) -> dict:
     return message
 
 
-def read_message(reader, *, allow_payload=True):
+def read_message(reader, *, allow_payload=True, max_payload=MAX_FRAME_BYTES):
     """Read one reply from a binary file object; returns ``(message, payload)``."""
     line = reader.readline()
     if not line:
         raise ConnectionError('agent closed the connection')
     message = parse_message_line(line)
     length = message.get('len', 0)
-    if type(length) is not int or length < 0 or (length and not allow_payload):
+    if type(length) is not int or not 0 <= length <= max_payload or (length and not allow_payload):
         raise ValueError('invalid agent payload length')
     payload = b''
     while len(payload) < length:

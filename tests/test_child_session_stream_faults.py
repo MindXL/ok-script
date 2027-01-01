@@ -262,9 +262,10 @@ def test_new_stream_during_recovery_discards_in_flight_image(server):
     _assert_released(spec)
 
 
-def _exit_with_live_stream(control, project_dir, token, ready, exit_now):
-    info = dict(port=1, pid=2, token=token)
-    with (patch.object(socket, 'create_connection', return_value=control),
+def _exit_with_live_stream(control, project_dir, info, ready, exit_now):
+    with (patch('ok.child_session.host.settings', return_value={'elevate': True}),
+          patch('ok.child_session.win_api.child_session_id', return_value=info['session']),
+          patch.object(socket, 'create_connection', return_value=control),
           patch.object(client.AgentClient, 'agent_info', return_value=info)):
         stream = client.AgentClient(project_dir).start_stream()
         assert stream.latest().seq == 1
@@ -282,7 +283,7 @@ def test_host_process_exit_releases_agent_and_named_objects(server, tmp_path):
     serving.start()
     ctx = multiprocessing.get_context('spawn')
     ready, exit_now = ctx.Event(), ctx.Event()
-    host = ctx.Process(target=_exit_with_live_stream, args=(control, str(tmp_path), agent.token, ready, exit_now))
+    host = ctx.Process(target=_exit_with_live_stream, args=(control, str(tmp_path), debug.agent_info(), ready, exit_now))
     try:
         host.start()
         control.close()

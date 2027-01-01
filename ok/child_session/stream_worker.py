@@ -2,6 +2,7 @@
 
 import threading
 import time
+from contextlib import ExitStack
 
 import numpy as np
 
@@ -23,11 +24,7 @@ class CaptureUnavailable(StreamError):
 def _open_capture(window):
     from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
 
-    capture = WindowsGraphicsCaptureMethod(window, backend='native')
-    if capture.session is None:
-        capture.close()
-        raise CaptureUnavailable
-    return capture
+    return WindowsGraphicsCaptureMethod(window, backend='native')
 
 
 class StreamWorker:
@@ -44,6 +41,7 @@ class StreamWorker:
         self._progress = time.monotonic()
         self._last_input_seq = 0
         self._error_type = None
+        self.cleanup_failed = False
 
     def start(self):
         self.thread.start()
@@ -134,9 +132,20 @@ class StreamWorker:
     def _cancelled(self):
         return self._stop.is_set() or self.agent.exit_event.is_set()
 
-    def _run(self):
+    def _close_resource(self, resource):
         try:
-            with FrameStream.attach(self.spec) as stream:
+            resource.close()
+        except BaseException:
+            # A capture failure can be recovered after teardown. A failed
+            # teardown itself cannot authorize a second writer or retirement.
+            self.cleanup_failed = True
+            raise
+
+    def _run(self):
+        resources = ExitStack()
+        try:
+            try:
+                stream = resources.enter_context(FrameStream.attach(self.spec))
                 with self._lock:
                     self._stream = stream
                 # A legacy frame request may still own the capture.
@@ -149,6 +158,8 @@ class StreamWorker:
                         self._produce(stream)
                 finally:
                     self.agent._capture_lock.release()
+            finally:
+                self._close_resource(resources)
         except StreamStopped:
             pass
         except Exception as exc:
@@ -174,6 +185,8 @@ class StreamWorker:
                 return
             capture = _open_capture(self.agent.window)
             session = capture.session
+            if session is None:
+                raise CaptureUnavailable
             while not self._cancelled():
                 self.agent.validate_target(self.spec)
                 self.agent.window.refresh_overlays()
@@ -211,4 +224,4 @@ class StreamWorker:
                 self._revoke(error)
             finally:
                 if capture is not None:
-                    capture.close()
+                    self._close_resource(capture)

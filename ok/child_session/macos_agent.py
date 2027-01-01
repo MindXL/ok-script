@@ -23,6 +23,7 @@ class MacOSAgentClient(AgentClient):
     # A disconnected command may already have posted an event. Never replay it.
     attempts = 1
     strict_input = True
+    windows_session = False
 
     def __init__(self, config, target):
         path = config.get("socket_path")
@@ -38,37 +39,51 @@ class MacOSAgentClient(AgentClient):
         self.target = asdict(hints)
         self.capabilities = frozenset()
 
-    def _connect(self):
+    def _connect(self, timeout=CALL_TIMEOUT):
         if self._sock is not None:
             return
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(CALL_TIMEOUT)
         self._sock = sock
         try:
+            sock.settimeout(timeout)
             sock.connect(self.path)
             if _peer_uid(sock) != self.uid or self.uid == os.getuid():
                 raise AgentError("unexpected child agent owner")
             self._reader = sock.makefile("rb")
             protocol.send_message(sock, dict(self.target, cmd="hello", version=protocol.PROTOCOL_VERSION))
-            reply, _ = protocol.read_message(self._reader)
-            if not reply.get("ok") or reply.get("platform") != "darwin":
+            reply, _ = protocol.read_message(self._reader, allow_payload=False)
+            capabilities = reply.get("capabilities", [])
+            if (reply.get("ok") is not True or reply.get("platform") != "darwin" or "error" in reply
+                    or not isinstance(capabilities, list) or not all(isinstance(c, str) for c in capabilities)):
                 raise AgentError(reply.get("error") or "invalid child agent handshake")
             self._hello = reply
-            self.capabilities = frozenset(reply.get("capabilities", ()))
+            self.capabilities = frozenset(capabilities)
+            self.connection_id = object()
         except Exception:
             self.close()
             raise
 
+    def close(self):
+        with self._lock:
+            super().close()
+            self.capabilities = frozenset()
+
     def start_stream(self, first_frame_timeout=3.0, *, on_invalidated=None, cancelled=None):
         # The inherited stream client would open a separate Windows TCP connection.
         raise AgentError("macOS child agent does not support frame streaming")
+
+    def _authorize(self, cmd, params):
+        if cmd == "quit_game" and cmd not in self.capabilities:
+            raise AgentError("macOS child agent does not support quit_game")
+        super()._authorize(cmd, params)
 
     def quit_game(self):
         """Only request a graceful quit of the bound target, never kill a local fallback."""
         with self._lock:
             if self._sock is None or "quit_game" not in self.capabilities:
                 return False
-            return bool((self.try_call("quit_game") or {}).get("ok"))
+            reply = self.try_call("quit_game") or {}
+            return reply.get("ok") is True and reply.get("unknown", False) is False
 
     def frame(self):
         reply, payload = self.request("frame")

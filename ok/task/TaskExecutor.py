@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from ok.child_session.stream import StreamStopped
 from ok.core.events import communicate
 from ok.core.notifications import alert_info
+from ok.device.interaction_methods.child_session import ChildSessionInteraction
 from ok.task.capture_stream import StreamPaused
 from ok.task.exceptions import FinishedException, TaskDisabledException, WaitFailedException, CaptureException, \
     HotkeyConfigException, ExecutorBusyException
@@ -70,6 +71,7 @@ class TaskExecutor:
     _capture_stream = None
     _capture_run = 0
     _frame_epoch = 0
+    _frame_from_recovery = False
     _frame: object
     paused: bool
     pause_start: float
@@ -314,18 +316,36 @@ class TaskExecutor:
 
     def _clear_frame_cache_locked(self):
         self._frame_epoch += 1
+        self._frame_from_recovery = False
         self._frame = self._last_frame = self._frame_snapshot = None
         self._last_frame_time = 0
+
+    def invalidate_child_capture(self, capture):
+        """Expire cached, deferred and recovery frames from the departing device."""
+        with self.lock:
+            job = self.current_job
+            if job is not None and job.capture is not None and job.capture is not capture:
+                return
+            self._capture_run += 1
+            self._clear_frame_cache_locked()
 
     def _cancel_capture_stream(self, *, task=None, job=None, paused=False):
         stream = self._capture_stream
         if stream is not None and (task is None or stream.task is task) and (job is None or stream.job is job):
             stream.stop(paused=paused)
+        elif paused and stream is None and isinstance(self.interaction, ChildSessionInteraction):
+            # A context outside its with block can still request recovery.
+            self.invalidate_child_capture(self.method)
 
     def _finish_capture_stream(self):
         """Expire deferred contexts too, even if this execution never entered one."""
-        self._capture_run += 1
-        stream = self._capture_stream
+        with self.lock:
+            self._capture_run += 1
+            stream = self._capture_stream
+            # Explicit recovery publishes after the stream has detached.
+            # That snapshot still belongs only to the originating run.
+            if self._frame_from_recovery:
+                self._clear_frame_cache_locked()
         if stream is not None:
             stream.finish()
 
@@ -349,6 +369,7 @@ class TaskExecutor:
                 # the snapshot copy no longer invalidates the epoch.
                 check_recovery()
             self._frame = self._last_frame = frame
+            self._frame_from_recovery = check_recovery is not None
             self._last_frame_time = captured_at
             self._frame_snapshot = snapshot
         if self.blur_overlay_processor:
@@ -723,18 +744,20 @@ class TaskExecutor:
     def _pop_job(self):
         with self.lock:
             if self._job_queue:
-                return self._job_queue.pop(0)
+                # Keep the job visible to cancellation and idle checks even
+                # before its future is marked running.
+                self.current_job = self._job_queue.pop(0)
+                return self.current_job
         return None
 
     def _run_job(self, job):
         owner = self._exclusive_owner
-        if owner is not None and job.owner != owner:
+        if job.cancel_requested or (owner is not None and job.owner != owner):
             job.future.cancel()
             return
         if not job.future.set_running_or_notify_cancel():
             return
         logger.info(f'start {job}')
-        self.current_job = job
         start = time.time()
         try:
             self.reset_scene(check_enabled=False)
@@ -751,7 +774,6 @@ class TaskExecutor:
         else:
             job.future.set_result(result)
         finally:
-            self.current_job = None
             self.reset_scene(check_enabled=False)
         logger.info(f'end {job}, cost: {time.time() - start:.2f}s')
 
@@ -899,13 +921,18 @@ class TaskExecutor:
         inside ``task.run()``, which is too late and can leave the task waiting
         indefinitely.
         """
-        if not is_trigger_task and self.interaction is not None:
-            guard = getattr(self.interaction, 'guard', None)
+        interaction = self.interaction
+        if isinstance(interaction, ChildSessionInteraction) and interaction.client.windows_session is True:
+            # A queued task may outlive the controller's probe. MCP jobs
+            # enter here directly, before reset or verification can act.
+            interaction.client.call('ping')
+        if not is_trigger_task and interaction is not None:
+            guard = getattr(interaction, 'guard', None)
             if guard is not None:
                 if not guard.is_open:
                     raise RuntimeError('macOS input gate closed; explicit restart required')
             else:
-                self.interaction.on_run()
+                interaction.on_run()
 
     def execute(self):
         logger.info(f"start execute")
@@ -913,7 +940,11 @@ class TaskExecutor:
             wake_version = self._get_wake_version()
             job = self._pop_job()
             if job is not None:
-                self._run_job(job)
+                try:
+                    self._run_job(job)
+                finally:
+                    with self.lock:
+                        self.current_job = None
                 continue
             if self.paused or self._exclusive_owner is not None:
                 # Only jobs run now; wait for one, or for start() / release.

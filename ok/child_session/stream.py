@@ -66,6 +66,9 @@ class StreamSpec:
     width: int
     height: int
     generation: bytes = field(default_factory=lambda: secrets.token_bytes(16), repr=False)
+    # Host-only provenance for explicit recovery after the control socket closes.
+    # Not part of the shared layout, wire contract or target equality.
+    _source: bytes | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
         _check_int('session_id', self.session_id, 1, 0xfffffffe)

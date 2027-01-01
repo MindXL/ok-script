@@ -110,6 +110,27 @@ def test_stop_timeout_keeps_capture_exclusive_until_close(worker, monkeypatch):
     assert producer.stop()
     assert not producer.agent._capture_lock.locked()
     assert producer.status()['error_type'] == 'RuntimeError'
+    assert not producer.cleanup_failed
+
+
+@pytest.mark.parametrize('failure', ['capture', 'mapping', 'initialization'])
+def test_failed_teardown_is_distinct_from_an_ordinary_capture_error(worker, monkeypatch, failure):
+    producer, endpoint = worker
+    capture = Mock()
+    if failure == 'initialization':
+        capture.session = None
+    capture.get_frame_for_probe.side_effect = RuntimeError('driver failure')
+    closer = endpoint.__exit__ if failure == 'mapping' else capture.close
+    closer.side_effect = OSError('cleanup failure')
+    monkeypatch.setattr(stream_worker, '_open_capture', lambda window: capture)
+    producer.start()
+    producer.thread.join(2)
+    assert not producer.thread.is_alive()
+    assert producer.cleanup_failed
+    assert producer.status()['state'] == 'failed'
+    assert not producer.agent._capture_lock.locked()
+    capture.close.assert_called_once()
+    endpoint.__exit__.assert_called_once()
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows WGC implementation')
