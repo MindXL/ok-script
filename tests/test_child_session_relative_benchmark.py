@@ -6,6 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from test_child_session_dispatch import wire
+
 pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows benchmark')
 
 
@@ -89,18 +91,19 @@ def test_agent_rechecks_before_effect_and_preserves_wheel_guard(bench, monkeypat
 
 
 @pytest.mark.parametrize('method', ['legacy', 'move', 'no_coalesce'])
-def test_missing_receipt_stops_even_if_legacy_interaction_swallows_error(bench, monkeypatch, tmp_path, method):
-    client = bench.ObservedClient(tmp_path)
+def test_missing_receipt_stops_even_if_legacy_interaction_swallows_error(bench, monkeypatch, tmp_path, method, wire):
+    client = bench.ObservedClient('project')
     task = bench.task_for(client)
     monkeypatch.setattr(bench, 'checkpoint', Mock(return_value=dict(cursor=[100, 200])))
-    monkeypatch.setattr(client, '_connect', Mock())
-    monkeypatch.setattr(client, '_hello', dict(ok=True, capabilities=[bench.CAPABILITY]))
-    exchange = Mock(side_effect=ConnectionResetError())
-    monkeypatch.setattr(bench.AgentClient, '_exchange', exchange)
+    # Drop the reply only after the peer receives the command. Replacing
+    # _exchange would also bypass the client's unknown-outcome handling.
+    wire.lose_reply = True
     error = RuntimeError if method == 'legacy' else bench.protocol.InputOutcomeUnknown
     with pytest.raises(error):
         bench.group(tmp_path, task, 2, {}, method)
-    exchange.assert_called_once()
+    command = 'move_relative' if method == 'legacy' else 'move_relative_native'
+    assert wire.received == ['hello', command] and wire.effects == [command]
+    assert client.connection_id is None
     assert len(client.actions) == 1 and 'reply' not in client.actions[0]
     bench.log.assert_called_once()
 
