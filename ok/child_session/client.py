@@ -3,12 +3,13 @@
 import socket
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import BinaryIO
 
 import numpy as np
 
-from ok.child_session import protocol
+from ok.child_session import authorization, protocol
 from ok.child_session.protocol import AgentError, InputOutcomeUnknown
 from ok.util.logger import Logger
 
@@ -197,21 +198,32 @@ class AgentClient:
         return data
 
     def _exchange(self, cmd, /, **params):
+        authorization.check_not_authorizing()
         sock, connection = self._sock, self.connection_id
+        if sock is None:
+            raise AgentNotReady('missing child-session socket')
+        data = self._prepare(cmd, params)
+        return self._dispatch(cmd, sock, connection, data)
+
+    def _check_dispatch(self, sock, connection):
+        with self._dispatch_lock:
+            self._check_generation(self._socket_generation)
+            if self._sock is not sock or self.connection_id is not connection:
+                raise AgentNotReady('child-session connection changed during authorization')
+
+    def _dispatch(self, cmd, sock, connection, data):
+        """Admit prepared bytes on the original socket, then collect one receipt."""
+        is_input = self.windows_session and (cmd in protocol.INPUT_COMMANDS or cmd == 'front')
+        if self.windows_session:
+            self._check_dispatch(sock, connection)
         try:
-            if sock is None:
-                raise AgentNotReady('missing child-session socket')
-            data = self._prepare(cmd, params)
-            if self.windows_session:
-                with self._dispatch_lock:
-                    self._check_generation(self._socket_generation)
-                    if self._sock is not sock or self.connection_id is not connection:
-                        raise AgentNotReady('child-session connection changed during authorization')
             # Admission above commits this one write. Revocation may now run,
             # but cannot replace the socket or discard an input acknowledgement.
             sock.sendall(data)
             reply, payload = protocol.read_message(self._reader, allow_payload=cmd == 'frame')
-            if self.windows_session and cmd in ('ping', 'window_info'):
+            if is_input:
+                self._validate_input_receipt(cmd, reply, payload)
+            elif self.windows_session and cmd in ('ping', 'window_info'):
                 self._validate_status(reply, self._agent, window=cmd == 'window_info')
             elif self.windows_session and cmd == 'frame':
                 self._check_agent()
@@ -220,13 +232,35 @@ class AgentClient:
                     or (reply.get('ok') is not True and not reply.get('error'))):
                 self.close()
                 raise AgentError(f'unconfirmed {cmd} response')
-        except AgentNotReady:
+        except (OSError, ValueError) as exc:
+            if not is_input:
+                raise
             self.close()
-            raise
+            self.last_error = f'child-session {cmd} outcome unknown, input was not retried'
+            logger.error(self.last_error)
+            raise InputOutcomeUnknown(self.last_error) from exc
+        return reply, payload
+
+    @staticmethod
+    def _validate_input_receipt(cmd, reply, payload):
+        error = reply.get('error')
+        accepted = reply.get('ok') is True and 'error' not in reply
+        rejected = (reply.get('ok', False) is False and isinstance(error, str) and bool(error.strip()))
+        if cmd == 'front' and reply.get('ok') is False and 'error' not in reply:
+            rejected = True  # Legacy foreground query returns a boolean.
+        if payload or reply.get('unknown', False) is not False or not (accepted or rejected):
+            raise ValueError('unconfirmed input')
+
+    def _result(self, reply, payload):
+        if reply.get('error'):
+            self.last_error = reply['error']
+            raise AgentError(reply['error'])
+        self.last_error = None
         return reply, payload
 
     def request(self, cmd: str, *, expected_connection=None, **kwargs):
         """Send one command; returns ``(reply, payload)``. Raises AgentError."""
+        authorization.check_not_authorizing()
         # A failed write or missing reply does not tell us whether the agent acted.
         generation = self._generation
         # Ordinary holds survive disconnect. A queued up may use a new socket
@@ -240,7 +274,6 @@ class AgentClient:
             pinned = self.windows_session and cmd not in _RETRYABLE and release_owner is None
             if pinned:
                 self._check_generation(generation)
-            is_input = self.windows_session and (cmd in protocol.INPUT_COMMANDS or cmd == 'front')
             if release_owner is not None and self._agent is not None and self._agent != release_owner:
                 raise AgentNotReady('child-session agent changed before release')
             for attempt in range(1, attempts + 1):
@@ -252,8 +285,6 @@ class AgentClient:
                         raise AgentNotReady('child-session agent changed before release')
                     if expected_connection is not None and self.connection_id is not expected_connection:
                         raise AgentNotReady('child-session connection changed before command dispatch')
-                    if is_input:
-                        return self._input_once(cmd, kwargs)
                     reply, payload = self._exchange(cmd, **kwargs)
                     break
                 except AgentError as e:
@@ -266,39 +297,68 @@ class AgentClient:
                     if attempt == attempts:
                         self.last_error = str(e)
                         raise AgentError(f'child-session agent call {cmd} failed: {e}') from e
-            if reply.get('error'):
-                self.last_error = reply['error']
-                raise AgentError(reply['error'])
-            self.last_error = None
-            return reply, payload
+            return self._result(reply, payload)
 
-    def _input_once(self, cmd, params):
-        # From sendall onwards, even a failed write may have reached the agent.
-        # Input commands always have a single attempt.
-        try:
-            reply, payload = self._exchange(cmd, **params)
-            error = reply.get('error')
-            accepted = reply.get('ok') is True and 'error' not in reply
-            rejected = (reply.get('ok', False) is False and isinstance(error, str) and bool(error.strip()))
-            if cmd == 'front' and reply.get('ok') is False and 'error' not in reply:
-                rejected = True  # Legacy foreground query returns a boolean.
-            if payload or reply.get('unknown', False) is not False or not (accepted or rejected):
-                raise ValueError('unconfirmed input')
-        except (OSError, ValueError) as exc:
-            self.close()
-            self.last_error = f'child-session {cmd} outcome unknown, input was not retried'
-            logger.error(self.last_error)
-            raise InputOutcomeUnknown(self.last_error) from exc
-        if error:
-            self.last_error = error
-            raise AgentError(error)
-        self.last_error = None
-        return reply, payload
+    def _confirm_window(self, expected):
+        info, payload = self._exchange('window_info')
+        target = tuple(info.get(k) for k in ('session', 'target_pid', 'hwnd', 'width', 'height'))
+        if (payload or 'error' in info or info.get('exists') is not True or info.get('foreground') is not True
+                or any(type(value) is not int for value in target) or target != expected):
+            raise AgentError('child-session target changed or lost focus')
+
+    def call_once(self, cmd: str, /, *, params: Mapping[str, object], expected_connection: object,
+                  expected_window: tuple[int, int, int, int, int] | None = None,
+                  before_send: Callable[[], None] | None = None) -> dict:
+        """Submit one Windows input or launch on an already authenticated connection.
+
+        Optionally recheck (session, target_pid, hwnd, width, height) and focus.
+        The synchronous callback runs at most once under the connection lock.
+        It must return None or raise, without blocking or calling a client.
+        Revocation can still prevent the write after authorization is consumed.
+        """
+        authorization.check_not_authorizing()
+        if not self.windows_session:
+            raise AgentError('call_once requires a Windows child session')
+        if before_send is not None and not callable(before_send):
+            raise AgentError('before_send must be callable')
+        if expected_window is not None and (
+                type(expected_window) is not tuple or len(expected_window) != 5
+                or any(type(v) is not int or v <= 0 for v in expected_window)):
+            raise AgentError('invalid expected_window')
+        values = authorization.snapshot(cmd, params)
+        with self._lock:
+            sock = self._sock
+            if (expected_connection is None or self.connection_id is not expected_connection
+                    or sock is None or self._reader is None):
+                raise AgentNotReady('call_once requires the original authenticated connection')
+            try:
+                if expected_window is not None:
+                    self._confirm_window(expected_window)
+                data = self._prepare(cmd, values)
+                self._check_dispatch(sock, expected_connection)
+            except AgentNotReady:
+                self.close()
+                raise
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise AgentError('child-session window check failed') from exc
+
+            # Keep business exceptions outside transport handlers. In particular,
+            # an OSError from the callback does not imply any input was written.
+            if before_send is not None:
+                authorization.authorize(before_send)
+            try:
+                reply, payload = self._dispatch(cmd, sock, expected_connection, data)
+            except (OSError, ValueError) as exc:
+                self.close()
+                raise AgentError(f'child-session agent call {cmd} failed: {exc}') from exc
+            return self._result(reply, payload)[0]
 
     def call(self, cmd: str, **kwargs) -> dict:
         return self.request(cmd, **kwargs)[0]
 
     def try_call(self, cmd: str, **kwargs):
+        authorization.check_not_authorizing()
         try:
             return self.call(cmd, **kwargs)
         except AgentError:
@@ -306,6 +366,7 @@ class AgentClient:
 
     def probe(self, *, window=False):
         """Keep an unsuitable agent visible to the UI without authorizing commands."""
+        authorization.check_not_authorizing()
         with self._lock:
             try:
                 info = self.call('window_info' if window else 'ping')

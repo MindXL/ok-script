@@ -4,7 +4,7 @@ import os
 import socket
 from contextlib import contextmanager
 
-from ok.child_session import host, protocol, win_api
+from ok.child_session import authorization, host, protocol, win_api
 from ok.child_session.client import CONNECT_TIMEOUT
 from ok.child_session.protocol import AgentError
 
@@ -84,6 +84,7 @@ def _reserve_client(client):
 
 def retire_idle(client, executor, project, session, info, current):
     """Use a single authenticated control exchange. Never reconnect to send a retirement."""
+    authorization.check_not_authorizing()
     generation = client._generation
     key = protocol.project_key(project)
     if (not isinstance(info, dict) or info.get('retire_idle') is not True

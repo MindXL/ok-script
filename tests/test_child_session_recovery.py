@@ -522,3 +522,32 @@ def test_window_info_reports_target_pid_separately_from_agent_identity(pair, mon
     pair.agent.window.hwnd = 0
     assert 'target_pid' not in pair.agent.window_info()
     lookup.assert_called_once_with(1)
+
+
+def test_authorized_press_and_unconditional_release_share_the_agent_socket(pair, monkeypatch):
+    monkeypatch.setattr(host, 'settings', lambda: {'elevate': False})
+    monkeypatch.setattr('win32process.GetWindowThreadProcessId', lambda hwnd: (8, 1234))
+    monkeypatch.setattr('win32gui.GetWindowText', lambda hwnd: 'target')
+    monkeypatch.setattr('win32gui.GetForegroundWindow', lambda: 1)
+    metrics = Mock()
+    metrics.windll.user32.GetSystemMetrics.return_value = 1000
+    monkeypatch.setattr(agent_server, 'ctypes', metrics)
+    pair.agent.window.client_size.return_value = (800, 600)
+    client = pair.client
+    client.call('ping')
+    connection = client.connection_id
+    approved = Mock(return_value=None)
+    params = dict(expected_connection=connection, expected_window=(42, 1234, 1, 800, 600),
+                  params={'key': 'a'}, before_send=approved)
+    assert client.call_once('key_down', **params)['ok']
+    pair.agent.input.key_down.assert_called_once_with(1, 'a')
+    assert pair.agent._held
+    pair.agent.window.client_size.return_value = (640, 480)
+    with pytest.raises(AgentError, match='target changed'):
+        client.call_once('key_down', **params)
+    approved.assert_called_once_with()
+    pair.agent.input.key_down.assert_called_once_with(1, 'a')
+    assert client.call('key_up', key='a')['ok']
+    pair.agent.input.key_up.assert_called_once_with(1, 'a')
+    assert not pair.agent._held
+    assert client.connection_id is connection
