@@ -2,6 +2,7 @@
 
 import io
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -45,8 +46,8 @@ def host(monkeypatch):
     agent.agent_info = Mock(return_value=dict(pid=5, port=123, session=2, token='auth'))
     control = SimpleNamespace(_agent=client._AgentIdentity(5, 123, 'auth', 2, True, None), _hello=BOTH,
                               connection_id=object())
-    stream = SimpleNamespace(spec=PACKET.spec, _control=control, _input_socket=None,
-                             _connection_id=control.connection_id)
+    stream = SimpleNamespace(spec=PACKET.spec, _control=control, _input_socket=None, _input_origin=None,
+                             _connection_id=control.connection_id, _closed=threading.Event(), _frames=Mock())
     check = Mock()
 
     def submit(action, **params):
@@ -134,6 +135,7 @@ def test_both_bound_entry_points_require_both_capabilities_on_input_socket(host,
 def test_reconnect_replaces_capabilities_and_ping_cannot_override_hello(host):
     first = host.queue(NATIVE, OLD, OK)
     second = host.queue(OLD, BOTH)
+    replacement = host.queue(BOTH)
     third = host.queue(BOTH, OK)
     assert host.agent.call('ping') == OLD
     host.ordinary.move_relative_native(7, -11)
@@ -142,6 +144,9 @@ def test_reconnect_replaces_capabilities_and_ping_cannot_override_hello(host):
     with pytest.raises(protocol.AgentError, match='relative_mouse_v1'):
         host.agent.call(COMMAND, **PARAMS)
     host.agent.agent_info.return_value['token'] = 'replacement'
+    with pytest.raises(client.AgentNotReady, match='connection changed'):
+        host.agent.request('stream_input', action=COMMAND, params=PARAMS, decision=DECISION)
+    assert [r['cmd'] for r in replacement.requests] == ['hello']
     assert host.agent.request('stream_input', action=COMMAND, params=PARAMS, decision=DECISION) == (OK, b'')
     assert [r['cmd'] for r in first.requests] == ['hello', 'ping', COMMAND]
     assert [r['cmd'] for r in second.requests] == ['hello', 'ping']

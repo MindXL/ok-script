@@ -77,11 +77,16 @@ def native_move(request, child_task, inputs, monkeypatch):
             ctypes.set_last_error(winerror)
             return driver_result
 
-        def wire(sock, message, payload=None):
+        write = socket.socket.sendall
+
+        def wire(sock, data, *args):
+            if sock is not client._sock:
+                return write(sock, data, *args)
+            message = protocol.parse_message_line(data)
             cmd = message.get('cmd')
             if cmd in protocol.INPUT_COMMANDS or cmd in ('stream_input', 'front'):
                 requests.append((sock, message))
-                send(sock, message, payload)
+                write(sock, data, *args)
                 if fault in ('write', 'timeout'):
                     # The request reached the driver before the host saw a failure.
                     assert reply_ready.wait(2)
@@ -89,6 +94,9 @@ def native_move(request, child_task, inputs, monkeypatch):
                         raise ConnectionAbortedError('write interrupted')
                     sock.settimeout(.05)
                 return
+            write(sock, data, *args)
+
+        def respond(sock, message, payload=None):
             if getattr(serving, 'pending', False):
                 serving.pending = False
                 replies.append(message)
@@ -103,7 +111,8 @@ def native_move(request, child_task, inputs, monkeypatch):
             send(sock, message, payload)
 
         monkeypatch.setattr(relative_mouse, '_send_input', lambda: submit)
-        monkeypatch.setattr(protocol, 'send_message', wire)
+        monkeypatch.setattr(socket.socket, 'sendall', wire)
+        monkeypatch.setattr(protocol, 'send_message', respond)
         expected, outcome = _task_move(dev, bound)
         if bound:
             assert not agent._worker.thread.is_alive()

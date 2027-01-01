@@ -5,7 +5,7 @@ import socket
 from contextlib import contextmanager
 
 from ok.child_session import host, protocol, win_api
-from ok.child_session.client import CONNECT_TIMEOUT
+from ok.child_session.client import CONNECT_TIMEOUT, _dispatch_lock
 from ok.child_session.protocol import AgentError
 
 
@@ -85,6 +85,7 @@ def _reserve_client(client):
 
 def retire_idle(client, executor, project, session, info, current):
     """Use a single authenticated control exchange. Never reconnect to send a retirement."""
+    generation = client._generation
     key = protocol.project_key(project)
     if (not isinstance(info, dict) or info.get('retire_idle') is not True
             or not isinstance(info.get('instance'), str) or not info['instance']
@@ -123,10 +124,14 @@ def retire_idle(client, executor, project, session, info, current):
                 hello, _ = protocol.read_message(reader, allow_payload=False)
                 if not matches(hello) or hello.get('retire_idle') is not True:
                     raise AgentError('agent changed or cannot retire safely')
+                request = protocol._encode_message(dict(expected, cmd='retire_idle'))
                 check_current()
                 if client._identity() != identity or exited(0):
                     raise AgentError('agent changed during recovery')
-                protocol.send_message(conn, dict(expected, cmd='retire_idle'))
+                check_current()
+                with _dispatch_lock:
+                    client._check_generation(generation)
+                conn.sendall(request)
                 reply, _ = protocol.read_message(reader, allow_payload=False)
                 if reply.get('busy') is True:
                     raise AgentBusy(f"agent refused recovery: {reply.get('error') or 'agent busy'}")

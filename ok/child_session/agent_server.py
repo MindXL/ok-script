@@ -661,7 +661,7 @@ class Agent:
                 except Exception as e:
                     # Expected rejections return a reply. An unexpected failure
                     # here can happen after the driver already accepted input.
-                    unknown = cmd in ('stream_input', protocol.RELATIVE_MOUSE_COMMAND)
+                    unknown = cmd in protocol.INPUT_COMMANDS or cmd in ('stream_input', 'front')
                     reason = type(e).__name__ if control or unknown else repr(e)
                     self.log(f'command {cmd} failed: {reason}')
                     reply, payload = {'error': f'{cmd} failed: {reason}'}, None

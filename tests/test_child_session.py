@@ -1886,7 +1886,7 @@ class TestAgentClientElevation(unittest.TestCase):
         self.enterContext(patch.object(host, 'settings', return_value=self.settings))
         self.session = self.enterContext(patch('ok.child_session.win_api.child_session_id', return_value=42))
         self.connect = self.enterContext(patch('socket.create_connection'))
-        self.send = self.enterContext(patch.object(protocol, 'send_message'))
+        self.send = self.connect.return_value.sendall
         self.read = self.enterContext(patch.object(protocol, 'read_message'))
         self.client = AgentClient('project')
         self.addCleanup(self.client.close)
@@ -1894,7 +1894,7 @@ class TestAgentClientElevation(unittest.TestCase):
             'port': 12345, 'pid': 7, 'session': 42, 'elevated': True, 'token': 'test'})
 
     def sent_commands(self):
-        return [call.args[1]['cmd'] for call in self.send.call_args_list]
+        return [protocol.parse_message_line(call.args[0])['cmd'] for call in self.send.call_args_list]
 
     def test_ordinary_handshake_overrides_admin_state_file_before_input(self):
         self.read.return_value = ({'ok': True, 'session': 42, 'elevated': False}, None)
@@ -2889,6 +2889,25 @@ class TestChildSessionTabRecovery(unittest.TestCase):
         stream.close.assert_called_once_with()
         with self.assertRaises(StreamStopped):
             capture.update_stream_size(stream, np.zeros((2, 3, 3), np.uint8))
+
+    def test_disconnect_invalidates_client_and_window(self):
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
+
+        tab = self.make_tab()
+        manager = DeviceManager.__new__(DeviceManager)
+        manager.executor = None
+        client = manager._child_session_client = Mock()
+        event = ExitEvent()
+        window = ChildSessionWindow(client, event)
+        manager.capture_method = ChildSessionCaptureMethod(client, window, event)
+        client.call.side_effect = [dict(width=100), dict(width=200)]
+        self.assertEqual(window.width, 100)
+        tab.device_manager = manager
+        tab.view.is_connected = False
+        tab._on_disconnected(1)
+        self.assertFalse(tab._agent_ready)
+        client.invalidate_connection.assert_called_once_with()
+        self.assertEqual(window.width, 200)
 
     def test_timeout_during_ping_prevents_dispatch_and_discards_stale_success(self):
         tab = self.start_pending_session()
