@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable, Mapping
 
 from ok.child_session import authorization
-from ok.child_session.client import _TaskInputCheck
+from ok.child_session.client import StreamClient, _TaskInputCheck
 from ok.child_session.protocol import RELEASE_COMMANDS, AgentError, InputOutcomeUnknown
 from ok.child_session.stream import FramePacket, StaleDecision, StreamBusy, StreamError, StreamStopped
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
@@ -97,9 +97,15 @@ class TaskCaptureStream:
                 self._check_task()
             raise
 
+    def _revoke_input(self):
+        client = self._client
+        if isinstance(client, StreamClient):
+            client.revoke_input()
+
     def _invalidate(self):
         # May run on a heartbeat/device thread. Never call the backend, scene
         # or task code from here. A delayed callback cannot clear a newer run.
+        self._revoke_input()
         self._cancelled.set()
         with self.executor.lock:
             self._packet = None

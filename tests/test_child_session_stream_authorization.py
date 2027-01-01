@@ -256,3 +256,63 @@ def test_last_identity_read_can_still_cancel_the_permit(decision, monkeypatch, c
         assert d.agent.connection_id is None
     d.permit.assert_not_called()
     assert 'stream_input' not in d.received and not d.effects
+
+
+@pytest.mark.parametrize('entry,admit', [
+    ('authorized', False), ('authorized', True), ('no_callback', True), ('legacy', True), ('release', True),
+])
+def test_frame_invalidation_between_local_check_and_admission(decision, monkeypatch, entry, admit):
+    d = decision
+    executor = d.stream.executor
+    capture = executor.method
+    inputs = d.stream.input_for(d.packet, max_age=.2)
+    if entry == 'release':
+        inputs.send_key_down('a')
+    pause = Pause()
+    check = d.agent._check_dispatch
+
+    def at_admission(sock, connection, stream=None, params=None, *, bind=False):
+        # Suspend the sender after its last local check, before taking the
+        # dispatch lock. The capture owner must be able to revoke in this gap.
+        if stream is d.control and bind == admit:
+            pause()
+        return check(sock, connection, stream, params, bind=bind)
+
+    monkeypatch.setattr(d.agent, '_check_dispatch', at_admission)
+
+    def send():
+        executor.thread = threading.current_thread()
+        if entry == 'release':
+            inputs.send_key_up('a')
+        elif entry == 'legacy':
+            inputs.send_key('a')
+        elif entry == 'no_callback':
+            submit(d, before_send=None)
+        else:
+            submit(d)
+
+    error = pause.race(send, lambda: executor.invalidate_child_capture(capture))
+    assert executor._frame is None and executor._capture_run != d.stream._run
+    assert d.permit.call_count == int(entry == 'authorized' and admit)
+    if entry == 'release':
+        assert error is None and d.effects == ['key_down', 'key_up']
+    else:
+        assert isinstance(error, StreamStopped)
+        assert not d.effects and 'stream_input' not in d.received
+        assert d.control._input_socket is None
+
+
+@pytest.mark.parametrize('lost', [False, True])
+def test_invalidation_after_admission_preserves_the_receipt(decision, lost):
+    d = decision
+    executor = d.stream.executor
+    d.after_effect.side_effect = lambda: executor.invalidate_child_capture(executor.method)
+    d.lose_reply = lost
+    if lost:
+        with pytest.raises(protocol.InputOutcomeUnknown):
+            submit(d)
+    else:
+        assert submit(d) == {'ok': True}
+    assert executor._frame is None and d.effects == ['click']
+    d.permit.assert_called_once_with()
+    assert d.received.count('stream_input') == 1

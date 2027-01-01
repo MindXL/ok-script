@@ -320,13 +320,20 @@ class TaskExecutor:
         self._frame = self._last_frame = self._frame_snapshot = None
         self._last_frame_time = 0
 
+    def _advance_capture_run_locked(self):
+        # Revoke before clearing the frame. A sender may already have passed
+        # its local task checks and be waiting for final write admission.
+        if self._capture_stream is not None:
+            self._capture_stream._revoke_input()
+        self._capture_run += 1
+
     def invalidate_child_capture(self, capture):
         """Expire cached, deferred and recovery frames from the departing device."""
         with self.lock:
             job = self.current_job
             if job is not None and job.capture is not None and job.capture is not capture:
                 return
-            self._capture_run += 1
+            self._advance_capture_run_locked()
             self._clear_frame_cache_locked()
 
     def _cancel_capture_stream(self, *, task=None, job=None, paused=False):
@@ -340,7 +347,7 @@ class TaskExecutor:
     def _finish_capture_stream(self):
         """Expire deferred contexts too, even if this execution never entered one."""
         with self.lock:
-            self._capture_run += 1
+            self._advance_capture_run_locked()
             stream = self._capture_stream
             # Explicit recovery publishes after the stream has detached.
             # That snapshot still belongs only to the originating run.

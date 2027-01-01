@@ -47,7 +47,8 @@ def host(monkeypatch):
     control = SimpleNamespace(_agent=client._AgentIdentity(5, 123, 'auth', 2, True, None), _hello=BOTH,
                               connection_id=object())
     stream = SimpleNamespace(spec=PACKET.spec, _control=control, _input_socket=None, _input_origin=None,
-                             _connection_id=control.connection_id, _closed=threading.Event(), _frames=Mock())
+                             _input_revoked=False, _connection_id=control.connection_id,
+                             _closed=threading.Event(), _frames=Mock())
     check = Mock()
 
     def submit(action, **params):

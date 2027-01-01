@@ -291,9 +291,11 @@ class AgentClient:
                         or stream._input_socket is not None and stream._input_socket is not sock):
                     raise StreamStopped('stream connection changed')
                 decision = params['decision']
-                if (params['action'] not in protocol.RELEASE_COMMANDS
-                        and not decision['capture_ns'] <= time.perf_counter_ns() < decision['expires_ns']):
-                    raise StaleDecision('decision frame expired')
+                if params['action'] not in protocol.RELEASE_COMMANDS:
+                    if stream._input_revoked:
+                        raise StreamStopped('task capture invalidated before input dispatch')
+                    if not decision['capture_ns'] <= time.perf_counter_ns() < decision['expires_ns']:
+                        raise StaleDecision('decision frame expired')
                 if bind:
                     stream._input_socket = sock
 
@@ -632,6 +634,7 @@ class StreamClient:
         self._input_origin: tuple[AgentClient, int] | None = None
         # Bind at the first guarded action. The device owns the socket.
         self._input_socket = None
+        self._input_revoked = False
         self._closed = threading.Event()
         self._callback_lock = threading.Lock()
         self._on_invalidated = on_invalidated
@@ -644,6 +647,15 @@ class StreamClient:
         except BaseException:
             self.close()
             raise
+
+    def revoke_input(self):
+        """Order task invalidation with both permit and write admission.
+
+        A stream belongs to one capture run. Once revoked, it can only
+        release holds. Never wait for the input socket or the agent here.
+        """
+        with _dispatch_lock:
+            self._input_revoked = True
 
     def _start(self, timeout, cancelled):
         def check_cancelled():
