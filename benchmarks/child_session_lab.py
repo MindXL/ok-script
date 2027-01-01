@@ -25,6 +25,8 @@ def require(condition, message):
 def target_pid(info):
     # Older wheel pairs report only the window PID. A modern agent's own
     # process ID must never substitute for a missing target.
+    if 'agent_pid' in info:
+        return info.get('pid')
     if 'target_pid' in info or 'project' in info or 'instance' in info:
         return info.get('target_pid')
     return info.get('pid')
