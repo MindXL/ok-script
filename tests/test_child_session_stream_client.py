@@ -126,6 +126,51 @@ def legacy_streaming_agent(streaming_agent):
     return agent, hello, window
 
 
+def test_explicit_hello_normalizes_legacy_pid_without_replacing_handshake(peer, legacy_streaming_agent):
+    queue, _, connect = peer
+    agent, hello, window = legacy_streaming_agent
+    requests = queue(hello, dict(hello, capabilities=[]), hello, window)
+    reply = agent.call('hello')
+    assert reply['agent_pid'] == 5 and 'pid' not in reply
+    assert reply['capabilities'] == [] and agent._supports(protocol.STREAM_CAPABILITY)
+    connection = agent.connection_id
+    assert agent.call('ping', expected_connection=connection)['agent_pid'] == 5
+    assert agent.call('window_info', expected_connection=connection)['pid'] == 42
+    agent.close()
+    assert connect.call_count == 1
+    assert [r['cmd'] for r in requests()] == ['hello', 'hello', 'ping', 'window_info']
+
+
+@pytest.mark.parametrize('invalid', ['wrong_pid', 'missing_pid', 'layout_change'])
+def test_explicit_hello_rejects_changed_legacy_identity(peer, legacy_streaming_agent, invalid):
+    queue, _, _ = peer
+    agent, hello, _ = legacy_streaming_agent
+    reply = hello.copy()
+    if invalid == 'wrong_pid':
+        reply['pid'] += 1
+    elif invalid == 'missing_pid':
+        del reply['pid']
+    else:
+        reply['agent_pid'] = reply.pop('pid')
+    requests = queue(hello, reply)
+    with pytest.raises(client.AgentNotReady):
+        agent.call('hello')
+    assert agent.connection_id is None
+    assert [r['cmd'] for r in requests()] == ['hello', 'hello']
+
+
+def test_explicit_hello_cannot_switch_current_connection_to_legacy_pid_layout(peer, streaming_agent):
+    queue, _, _ = peer
+    agent, hello, *_ = streaming_agent
+    legacy = dict(hello, version=1, retire_idle=True)
+    legacy['pid'] = legacy.pop('agent_pid')
+    queue(hello, hello, legacy)
+    assert agent.call('hello')['agent_pid'] == 5
+    with pytest.raises(client.AgentNotReady):
+        agent.call('hello')
+    assert agent.connection_id is None
+
+
 def test_legacy_pid_layout_is_normalized_on_both_sockets(peer, legacy_streaming_agent):
     queue, _, _ = peer
     agent, hello, window = legacy_streaming_agent

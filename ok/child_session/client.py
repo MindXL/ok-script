@@ -254,7 +254,7 @@ class AgentClient:
         # admitting a write so a local failure is never an unknown outcome.
         try:
             data = protocol._encode_message(dict(params, cmd=cmd))
-            if cmd != 'hello':
+            if cmd != 'hello' or self._agent is not None:
                 self._authorize(cmd, params)
             if stream is not None and params['action'] not in protocol.RELEASE_COMMANDS:
                 stream._frames.check_running()
@@ -320,7 +320,8 @@ class AgentClient:
                 reply, payload = protocol.read_message(self._reader, allow_payload=cmd == 'frame')
             if is_input:
                 self._validate_input_receipt(cmd, reply, payload)
-            elif self.windows_session and cmd in ('ping', 'window_info'):
+            elif self.windows_session and connection is not None and cmd in ('hello', 'ping', 'window_info'):
+                # Only _connect negotiates the PID layout. A later hello is a status query.
                 if self._legacy_pid_layout:
                     try:
                         reply = protocol.normalize_legacy_status(reply, window=cmd == 'window_info')
