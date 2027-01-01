@@ -36,8 +36,7 @@ class Peer:
         request, payload = protocol.read_message(io.BytesIO(data), allow_payload=False)
         cmd = request['cmd']
         state.received.append(cmd)
-        identity = dict(ok=True, agent_pid=5, instance=state.info['instance'], session=2, elevated=True,
-                        project=protocol.project_key('project'))
+        identity = dict(state.status, instance=state.info['instance'])
         if cmd in ('hello', 'ping'):
             if cmd == 'hello':
                 assert request['token'] == state.info['token'] and request['require_admin']
@@ -66,6 +65,8 @@ def wire(monkeypatch):
     import ok.child_session as package
 
     state = SimpleNamespace(info=dict(pid=5, port=123, token='auth', session=2, instance='first'),
+                            status=dict(ok=True, agent_pid=5, session=2, elevated=True,
+                                        project=protocol.project_key('project')),
                             writes=[], received=[], effects=[], after_effect=Mock(), window=Mock(),
                             lose_reply=False, receipt=None)
     state.host = Mock(settings=lambda: {'elevate': True})
@@ -104,6 +105,34 @@ class Pause:
             return pending.exception(3)
 
 
+@pytest.mark.parametrize('cmd', ['hello', 'ping', 'window_info'])
+@pytest.mark.parametrize('invalid', ['missing', 'mismatch'])
+def test_matching_pid_cannot_substitute_for_agent_pid(wire, cmd, invalid):
+    if cmd != 'hello':
+        wire.agent.call('ping')
+    wire.status['pid'] = wire.info['pid']
+    if invalid == 'missing':
+        del wire.status['agent_pid']
+    else:
+        wire.status['agent_pid'] += 1
+    with pytest.raises(client.AgentNotReady):
+        wire.agent.call('click' if cmd == 'hello' else cmd)
+    assert wire.agent.connection_id is None
+    assert wire.received == (['hello'] if cmd == 'hello' else ['hello', 'ping', cmd])
+    assert not wire.effects
+
+
+def test_window_pid_does_not_change_the_authenticated_agent(wire):
+    wire.agent.call('ping')
+    connection = wire.agent.connection_id
+    wire.status['pid'] = 99
+    window = wire.agent.call('window_info')
+    assert window['pid'] == 99 and window['agent_pid'] == wire.info['pid']
+    wire.agent.call('click', expected_connection=connection)
+    assert wire.received == ['hello', 'ping', 'window_info', 'click']
+    assert wire.effects == ['click']
+
+
 @pytest.mark.parametrize('phase', ['initial', 'handshake', 'identity', 'policy', 'encode', 'ping'])
 def test_revocation_before_write_or_status_publication(wire, monkeypatch, phase):
     agent = wire.agent
@@ -135,7 +164,7 @@ def test_revocation_before_write_or_status_publication(wire, monkeypatch, phase)
     assert wire.effects == ['click']
 
 
-@pytest.mark.parametrize('change', ['invalidate', 'reconnect', 'replace'])
+@pytest.mark.parametrize('change', ['invalidate', 'reconnect', 'instance', 'agent_pid'])
 @pytest.mark.parametrize('cmd', ['launch', 'key_up', 'mouse_up'])
 def test_queued_command_requires_original_connection_or_same_agent_cleanup(wire, monkeypatch, change, cmd):
     agent = wire.agent
@@ -170,14 +199,17 @@ def test_queued_command_requires_original_connection_or_same_agent_cleanup(wire,
                 agent.invalidate_connection()
             else:
                 agent.close()
-                if change == 'replace':
+                if change == 'instance':
                     wire.info['instance'] = 'second'
+                elif change == 'agent_pid':
+                    wire.info['pid'] = wire.status['agent_pid'] = 6
                 agent.call('ping')
         error = pending.exception(3)
-    if release and change != 'replace':
+    replaced = change in ('instance', 'agent_pid')
+    if release and not replaced:
         assert error is None and wire.received.count(cmd) == wire.effects.count(cmd) == 1
         return
-    if change == 'replace':
+    if replaced:
         assert agent.connection_id is not None
     assert cmd not in wire.received and cmd not in wire.effects
     assert isinstance(error, client.AgentNotReady)
