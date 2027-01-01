@@ -219,8 +219,10 @@ class Agent:
         self.window = GameWindow(self.exit_event, log)
         self.token = secrets.token_hex(16)
         self.instance = secrets.token_hex(16)
-        self._admission = threading.Lock()
+        self._admission = threading.Condition()
+        self._connections = set()
         self._clients = set()
+        self._background_actions = 0
         self._retiring = False
         self.session = win_api.current_session_id()
         self.elevated = win_api.is_elevated()
@@ -268,7 +270,7 @@ class Agent:
                 if worker and worker.spec.generation == spec.generation:
                     if worker.owner is not owner or worker.spec != spec:
                         return {'error': 'stream generation already used'}
-                elif worker and worker.thread.is_alive():
+                elif self._active_worker():
                     return {'error': 'capture stream busy'}
                 else:
                     worker = StreamWorker(self, owner, spec)
@@ -289,12 +291,13 @@ class Agent:
         with self._stream_lock:
             worker = self._worker
         if worker and (owner is None or worker.owner is owner) and worker.thread.is_alive():
-            worker.stop()
+            return worker.stop()
+        return True
 
     def _active_worker(self):
         # Under _stream_lock, retain ownership through native teardown even
         # if a bounded stop already returned to the controlling connection.
-        if self._worker and self._worker.thread.is_alive():
+        if self._worker and (self._worker.thread.is_alive() or self._worker.cleanup_failed):
             return self._worker
 
     def frame(self, *, recovery=None):
@@ -388,6 +391,21 @@ class Agent:
 
     # --- background cleanup (this session only) -------------------------------
 
+    def _background_action(self, action, *args):
+        # Reserve only the operation that affects the desktop, not the
+        # lifetime of a periodic monitor. Never hold admission over Win32.
+        with self._admission:
+            if self._retiring or self.exit_event.is_set():
+                return False
+            self._background_actions += 1
+        try:
+            action(*args)
+            return True
+        finally:
+            with self._admission:
+                self._background_actions -= 1
+                self._admission.notify_all()
+
     def close_startup_apps(self):
         import psutil
         if not self.close_apps:
@@ -399,12 +417,13 @@ class Agent:
                 name = (proc.info['name'] or '').lower()
                 if name in self.close_apps and win_api.process_session_id(proc.info['pid']) == self.session:
                     try:
-                        proc.kill()
+                        if not self._background_action(proc.kill):
+                            return
                         closed += 1
                         self.log(f'closed startup app {proc.info["name"]} pid={proc.info["pid"]}')
                     except Exception as e:
                         self.log(f'could not close {proc.info["name"]}: {e}')
-            time.sleep(2)
+            self.exit_event.wait(2)
         self.log(f'startup app cleanup finished, closed {closed}')
 
     def dismiss_system_app_errors(self):
@@ -425,7 +444,8 @@ class Agent:
                 win32gui.EnumWindows(collect, None)
                 for h in found:
                     title = win32gui.GetWindowText(h)
-                    win32gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)
+                    if not self._background_action(win32gui.PostMessage, h, win32con.WM_CLOSE, 0, 0):
+                        return
                     self.log('dismissed system app error box:', title.rsplit('\\', 1)[-1])
             except Exception as e:
                 self.log('dismiss error:', repr(e))
@@ -517,6 +537,8 @@ class Agent:
             return 'agent stopping'
         if self._clients != {conn}:
             return 'another client is connected'
+        if self._background_actions:
+            return 'background cleanup in progress'
         # A bounded stop can return before native capture or teardown finishes.
         # Do not nest the stream and input locks or wait for a driver here.
         if not self._stream_lock.acquire(blocking=False):
@@ -556,7 +578,23 @@ class Agent:
         return all(type(state.get(k)) is type(v) and state[k] == v for k, v in identity.items())
 
     def serve_connection(self, conn):
-        reader = conn.makefile('rb')
+        # Only authenticated peers can reserve work. Track all readers so
+        # shutdown can wake even a peer that has not yet sent its hello.
+        with self._admission:
+            if self.exit_event.is_set() or self._retiring:
+                conn.close()
+                return
+            self._connections.add(conn)
+        try:
+            with conn, conn.makefile('rb') as reader:
+                self._serve_commands(conn, reader)
+        finally:
+            with self._admission:
+                self._clients.discard(conn)
+                self._connections.discard(conn)
+                self._admission.notify_all()
+
+    def _serve_commands(self, conn, reader):
         authed = False
         legacy_window_pid = False
         control = False
@@ -616,15 +654,11 @@ class Agent:
             try:
                 if control:
                     self._stop_stream(conn)
+            finally:
                 if stream_input:
                     self._inputs.release(connection=conn)
-            finally:
-                with self._admission:
-                    self._clients.discard(conn)
-                    if retiring:
-                        self.exit_event.set()
-                reader.close()
-                conn.close()
+                if retiring:
+                    self.exit_event.set()
 
     def _listen(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -668,21 +702,46 @@ class Agent:
         finally:
             self.exit_event.set()
             server.close()
-            self._stop_stream()
-            if self._capture_lock.acquire(timeout=1):
+            self._shutdown()
+
+    def _shutdown(self):
+        """Drain owned resources before withdrawing this instance's publication."""
+        self.exit_event.set()
+        with self._admission:
+            connections = tuple(self._connections)
+        # A queued frame or configure request may be waiting on a driver
+        # that has not returned. Let the waiter see the stop signal now.
+        with self._stream_lock:
+            self._stream_lock.notify_all()
+        # Serving threads own their readers, sockets and disconnect cleanup.
+        for conn in connections:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        with self._admission:
+            drained = self._admission.wait_for(
+                lambda: not self._connections and not self._background_actions, timeout=2)
+        try:
+            stopped = self._stop_stream()
+            acquired = self._capture_lock.acquire(timeout=1)
+            if acquired:
                 try:
                     self._close_capture()
                 finally:
                     self._capture_lock.release()
+        finally:
             cleanup = self._inputs.release()
             if cleanup is not None:
                 cleanup.join(1)
-            with protocol.config_lock(self.project_dir):
-                info = protocol.read_json(protocol.agent_file(self.project_dir)) or {}
-                if (info.get('pid') == os.getpid() and info.get('token') == self.token
-                        and info.get('instance') == self.instance):
-                    os.remove(protocol.agent_file(self.project_dir))
-            self.log('agent stopped')
+        if (not drained or not stopped or not acquired or self._inputs.busy()
+                or (self._worker and self._worker.cleanup_failed)):
+            raise RuntimeError('agent cleanup incomplete, retaining publication')
+        with protocol.config_lock(self.project_dir):
+            path = protocol.agent_file(self.project_dir)
+            if self._owns_state(protocol.read_json(path)):
+                os.remove(path)
+        self.log('agent stopped')
 
 
 def _startup_config(project_dir):
