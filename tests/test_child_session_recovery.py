@@ -342,6 +342,43 @@ def test_retirement_leaves_other_project_in_same_session_untouched(pair):
     other.input.mouse_up.assert_not_called()
 
 
+def test_capture_reservation_prevents_retirement_without_waiting_for_capture(pair):
+    with pair.agent._capture_lock:
+        with pytest.raises(recovery.AgentBusy):
+            pair.retire()
+    pair.join()
+    assert not pair.agent.exit_event.is_set()
+    pair.retire()
+
+
+def test_pending_release_is_busy_even_before_it_takes_the_input_lock(pair, monkeypatch):
+    from ok.child_session import stream_input
+
+    entered, resume = threading.Event(), threading.Event()
+
+    class DelayedCleanup(threading.Thread):
+        def run(self):
+            entered.set()
+            assert resume.wait(5)
+            super().run()
+
+    inputs = pair.agent._inputs
+    with monkeypatch.context() as patch:
+        patch.setattr(stream_input, 'threading', SimpleNamespace(Thread=DelayedCleanup))
+        with inputs._lock:
+            cleanup = inputs.release(connection=object())
+    try:
+        assert entered.wait(2)
+        with pytest.raises(recovery.AgentBusy):
+            pair.retire()
+        pair.join()
+        assert not pair.agent.exit_event.is_set()
+    finally:
+        resume.set()
+        pair.join(cleanup)
+    pair.retire()
+
+
 def test_held_input_prevents_retirement_even_after_disconnect(pair):
     pair.agent.handle('key_down', {'key': 'a'})
     with pytest.raises(AgentError, match='refused'):

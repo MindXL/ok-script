@@ -42,6 +42,9 @@ class Input:
     # Set during a decision-bound command or a native relative move. Legacy
     # ordinary input still has its usual foreground recovery and timing.
     guard = None
+    # An ordinary driver may fail after posting a press. The dispatcher reads
+    # this under its input lock so an uncertain hold still prevents retirement.
+    pending = None
 
     def __init__(self, log=None, window=None):
         from pynput import keyboard, mouse
@@ -208,6 +211,8 @@ class Input:
                 # The driver can raise after sending a press. Keep its cleanup
                 # even if the caller never gets as far as a try/finally.
                 self.guard.pending = down
+        elif down is not None:
+            self.pending = down
 
     def _sleep(self, seconds):
         if self.guard is None or seconds <= .025:
@@ -282,6 +287,7 @@ class Input:
 
     def mouse_up(self, hwnd, key='left'):
         self.mouse.release(self._button(key))
+        self.pending = None
         if self.guard is not None:
             self.guard.released('mouse_up', key)
 
@@ -341,6 +347,7 @@ class Input:
             self.mouse_up(hwnd, key)
         else:
             self.keyboard.release(self._key(key))
+            self.pending = None
             if self.guard is not None:
                 self.guard.released('key_up', key)
 

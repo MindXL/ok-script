@@ -222,7 +222,6 @@ class Agent:
         self._admission = threading.Lock()
         self._clients = set()
         self._retiring = False
-        self._held = set()
         self.session = win_api.current_session_id()
         self.elevated = win_api.is_elevated()
         self._capture = None
@@ -480,16 +479,7 @@ class Agent:
                 return {'error': 'game window not found in the child session'}, None
             from ok.child_session.agent_input import NotInFront
             try:
-                reply = self._inputs.ordinary(hwnd, cmd, req)
-                if reply.get('ok') and cmd in ('key_down', 'key_up', 'mouse_down', 'mouse_up'):
-                    kind, action = cmd.split('_')
-                    button = (kind, req.get('key', 'left'))
-                    with self._admission:
-                        if action == 'down':
-                            self._held.add(button)
-                        else:
-                            self._held.discard(button)
-                return reply, None
+                return self._inputs.ordinary(hwnd, cmd, req), None
             except NotInFront as e:
                 self.log(f'{cmd} not sent: {e}')
                 return {'error': str(e)}, None
@@ -520,24 +510,50 @@ class Agent:
         self.log('restarting')
         self.exit_event.set()
 
+    def _busy_reason(self, conn):
+        # Admission is closed to new clients. Each existing client stays
+        # registered through its reply and scheduling of any disconnect cleanup.
+        if self._retiring or self.exit_event.is_set():
+            return 'agent stopping'
+        if self._clients != {conn}:
+            return 'another client is connected'
+        # A bounded stop can return before native capture or teardown finishes.
+        # Do not nest the stream and input locks or wait for a driver here.
+        if not self._stream_lock.acquire(blocking=False):
+            return 'capture transition in progress'
+        try:
+            if self._active_worker() or self._capture_lock.locked():
+                return 'capture or stream cleanup in progress'
+        finally:
+            self._stream_lock.release()
+        if self._inputs.busy():
+            return 'input held or cleanup in progress'
+        return None
+
     def _retire_idle(self, conn, req):
-        # A connection stays registered through every command and its reply,
-        # including a long capture or input even when its peer disconnects.
         with self._admission:
-            if self._retiring or self.exit_event.is_set() or self._clients != {conn} or self._held:
-                return {'busy': True, 'error': 'agent busy: release held input and close other clients before retrying'}
-            if self.elevated or any(req.get(k) != v for k, v in self._identity().items()):
+            if reason := self._busy_reason(conn):
+                return {'busy': True, 'error': f'agent busy: {reason}'}
+            if self.elevated or any(type(req.get(k)) is not type(v) or req[k] != v
+                                    for k, v in self._identity().items()):
                 return {'error': 'agent identity changed'}
             with protocol.config_lock(self.project_dir):
                 state = protocol.read_json(protocol.agent_file(self.project_dir))
-                if (not isinstance(state, dict) or state.get('token') != self.token
-                        or state.get('instance') != self.instance or state.get('pid') != os.getpid()
-                        or state.get('session') != self.session
+                if (not self._owns_state(state)
                         or _startup_config(self.project_dir).get('elevate') is not True):
                     return {'error': 'agent state or elevation policy changed'}
                 self._retiring = True
             self.log(f'retiring idle agent pid={os.getpid()} session={self.session}')
             return dict(self._identity(), ok=True, retiring=True)
+
+    def _owns_state(self, state):
+        if not isinstance(state, dict) or state.get('token') != self.token:
+            return False
+        identity = self._identity()
+        # Older state files are scoped by their path and omit the project key.
+        if 'project' not in state:
+            del identity['project']
+        return all(type(state.get(k)) is type(v) and state[k] == v for k, v in identity.items())
 
     def serve_connection(self, conn):
         reader = conn.makefile('rb')
