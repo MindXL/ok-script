@@ -264,6 +264,15 @@ def test_paused_executor_keeps_queued_work_busy_until_cancelled():
     recovery.require_idle(executor)
 
 
+def test_recovery_refuses_an_executor_transition_without_waiting():
+    from test_executor_jobs import make_test_executor
+
+    executor = make_test_executor(None, None)
+    with executor.lock, pytest.raises(recovery.AgentBusy, match='executor state'):
+        recovery.require_idle(executor)
+    recovery.require_idle(executor)
+
+
 def test_job_cannot_appear_idle_between_dequeue_and_execution(monkeypatch):
     from test_executor_jobs import make_test_executor
 
@@ -291,6 +300,7 @@ def test_job_cannot_appear_idle_between_dequeue_and_execution(monkeypatch):
         executor.thread.join(3)
         assert not executor.thread.is_alive()
     action.assert_not_called()
+    assert executor.current_job is None
     recovery.require_idle(executor)
 
 

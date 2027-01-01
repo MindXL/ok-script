@@ -43,6 +43,18 @@ def child_task(server, development):
     manager.capture_method.close()
 
 
+def test_mcp_rejects_ordinary_agent_before_task_reset(child_task):
+    dev, agent = child_task
+    agent.elevated = False
+    path = write_task(dev.root)
+    result = wait_run(dev.runner, dev.runner.run_task(str(path))['run_id'])
+    assert result['state'] == 'failed'
+    assert dev.app.events == ['cleanup']
+    assert dev.executor.exclusive_owner is None
+    agent.legacy.do_get_frame_wait.assert_not_called()
+    assert agent._worker is None
+
+
 def test_stream_observation_and_return_to_on_demand(child_task):
     require_global_mapping()
     dev, agent = child_task

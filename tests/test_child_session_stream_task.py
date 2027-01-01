@@ -77,6 +77,25 @@ def assert_empty(executor):
     assert executor.get_frame_snapshot() is None
 
 
+def test_stopping_a_child_task_does_not_resume_the_paused_queue(running):
+    task, executor, _, _ = running
+    executor.pause()
+    task.disable()
+    task.unpause()
+    assert executor.paused and not task.paused
+
+
+@pytest.mark.parametrize('trigger', [False, True])
+def test_task_rechecks_windows_agent_on_dispatch(running, trigger):
+    _, executor, client, _ = running
+    client.windows_session = True
+    client.call.side_effect = AgentError('agent no longer ready')
+    with pytest.raises(AgentError, match='no longer ready'):
+        executor._prepare_task_for_run(trigger)
+    client.call.assert_called_once_with('ping')
+    client.frame.assert_not_called()
+
+
 def test_queued_and_ordinary_tasks_never_request_a_stream(runtime):
     executor, client, app = runtime
     task = BaseTask(executor, app)
