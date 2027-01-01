@@ -57,15 +57,15 @@ class ChildSessionWindow:
             if (refresh or getattr(self.client, 'connection_id', None) is not self._info_connection
                     or time.monotonic() - self._info_time > INFO_TTL):
                 try:
-                    self._info = self.client.call('window_info')
+                    self._info, self._info_connection = self.client.window_info_with_connection()
                 except AgentError as e:
                     logger.debug(f'child session window_info failed: {e}')
                     self._info = {}
-                self._info_connection = getattr(self.client, 'connection_id', None)
+                    self._info_connection = None
                 self._info_time = time.monotonic()
-                if generation != self._generation:
-                    self._info_time = 0
-                    return {}
+            if generation != self._generation or self._info_connection is not self.client.connection_id:
+                self._info_time = 0
+                return {}
             return self._info
 
     def do_update_window_size(self):

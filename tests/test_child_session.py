@@ -17,8 +17,12 @@ class FakeClient:
     """Records agent calls and returns canned replies."""
 
     def __init__(self, replies=None):
+        self.connection_id = object()
         self.calls = []
         self.replies = replies or {}
+
+    def window_info_with_connection(self):
+        return self.call('window_info'), self.connection_id
 
     def call(self, cmd, **kwargs):
         self.calls.append((cmd, kwargs))
@@ -253,6 +257,7 @@ class TestChildSessionWindow(unittest.TestCase):
         from ok.device.capture_methods.child_session import ChildSessionWindow
         client = Mock(connection_id=object())
         client.call.side_effect = [dict(width=100), dict(width=200), dict(width=300)]
+        client.window_info_with_connection.side_effect = lambda: FakeClient.window_info_with_connection(client)
         window = ChildSessionWindow(client, Mock())
         self.assertEqual(100, window.width)
         client.connection_id = object()
@@ -287,7 +292,7 @@ class TestChildSessionWindow(unittest.TestCase):
         from ok.child_session.protocol import AgentError
         from ok.device.capture_methods.child_session import ChildSessionWindow
         client = Mock()
-        client.call.side_effect = AgentError('not running')
+        client.window_info_with_connection.side_effect = AgentError('not running')
         window = ChildSessionWindow(client, Mock())
         self.assertFalse(window.exists)
         self.assertEqual(0, window.width)
@@ -2965,6 +2970,7 @@ class TestChildSessionTabRecovery(unittest.TestCase):
         window = ChildSessionWindow(client, event)
         manager.capture_method = ChildSessionCaptureMethod(client, window, event)
         client.call.side_effect = [dict(width=100), dict(width=200)]
+        client.window_info_with_connection.side_effect = lambda: FakeClient.window_info_with_connection(client)
         self.assertEqual(window.width, 100)
         tab.device_manager = manager
         tab.view.is_connected = False
