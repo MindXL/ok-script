@@ -95,6 +95,57 @@ explicit refusal. Check the application state before deciding what to do next.
 
 These Windows settings do not apply to the [macOS helper](../macos.md).
 
+## Authorize one Windows command
+
+Use `AgentClient.call_once()` when an application must check or consume a
+one-use permit immediately before sending input. Start with a live connection
+and keep its non-null `connection_id` with the observation that informed the
+action. The example assumes the application supplies `permit.consume_if_current`.
+
+```python
+client.call("ping")
+connection = client.connection_id
+if connection is None:
+    raise RuntimeError("Lost the child session")
+info = client.call("window_info", expected_connection=connection)
+if not info.get("foreground") or not info.get("target_pid"):
+    raise RuntimeError("Cannot verify the foreground window")
+window = (info["session"], info["target_pid"], info["hwnd"], info["width"], info["height"])
+
+client.call_once("click", params={"x": 10, "y": 20},
+                 expected_connection=connection, expected_window=window,
+                 before_send=permit.consume_if_current)
+```
+
+The client snapshots scalar parameters before waiting for the connection.
+It never connects or retries on this path. With `expected_window` it first
+requests fresh window information on that connection and checks focus, session,
+target process, handle and client size. Older agents without `target_pid` fail
+this check. The `pid` field identifies the agent. Omitting `expected_window`
+skips this observation, for example when launching an application.
+
+After encoding and verifying the agent and elevation policy, the client calls
+`before_send()` at most once under the connection lock. This optional callback
+must be synchronous and brief. Check cancellation, device ownership and
+observation age here. Consume the application permit atomically and return
+`None` to proceed. Any other result raises `AgentError`. A raised exception
+propagates unchanged. Neither refusal sends the action. Do not wait for I/O,
+acquire a contended lock or call a client from the callback. Nested requests
+on the same thread are rejected.
+
+The client rechecks local connection validity after the callback. Revocation
+can still prevent a write after the permit was consumed. The window can change
+after observation, and the application owns permit reuse across calls.
+An ambiguous input receipt raises `InputOutcomeUnknown`. A lost launch reply
+raises `AgentError` and the application may already have started.
+
+Supported commands are `click`, `mouse_down`, `move`, `move_relative`, `scroll`,
+`swipe`, `key_down`, `send_key`, `input_text` and `launch`. Use integer coordinates
+and seconds for timing fields, including `swipe` duration. For `launch`, pass
+`path` and optionally `args` and `cwd` as strings. Keep cleanup independent
+of authorization by calling `client.call("key_up", key=...)` or
+`client.call("mouse_up", key=...)` in a `finally` block.
+
 ## Limitations
 
 - Tasks that call Win32 functions or Pynput on the host directly (for example to
