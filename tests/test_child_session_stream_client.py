@@ -96,6 +96,161 @@ def test_old_agent_still_supports_native_frame(peer):
     assert connect.call_count == 2
 
 
+@pytest.fixture
+def streaming_agent(peer, monkeypatch):
+    """Advertise distinct agent and window PIDs on both authenticated sockets."""
+    from ok.child_session import host
+
+    state = dict(port=123, pid=5, session=2, token='auth', instance='original')
+    policy = {'elevate': True}
+    monkeypatch.setattr(host, 'settings', lambda: policy.copy())
+    monkeypatch.setattr(client.AgentClient, 'agent_info', lambda self: state.copy())
+    monkeypatch.setattr(client.time, 'perf_counter_ns', lambda: 150)
+    identity = dict(pid=5, project=protocol.project_key('project'), instance='original')
+    hello = dict(HELLO, **identity, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY,
+                                                 protocol.RELATIVE_MOUSE_CAPABILITY])
+    window = dict(WINDOW, **identity, target_pid=42)
+    agent = client.AgentClient('project')
+    try:
+        yield agent, hello, window, state, policy
+    finally:
+        agent.close()
+
+
+@pytest.mark.parametrize('entry', ['frame', 'start', 'recover', 'stream_start', 'stream_input',
+                                   'stream_stop', 'move_relative_native'])
+def test_admin_requirement_blocks_extension_commands_before_dispatch(peer, streaming_agent, entry):
+    queue, _, _ = peer
+    agent, hello, *_ = streaming_agent
+    requests = queue(dict(hello, elevated=False), eof=True)
+    spec = StreamSpec(2, 42, 17, 3, 1)
+    packet = FramePacket(spec, 1, 100, 110, 120, Mock())
+    with pytest.raises(protocol.AgentError):
+        if entry == 'frame':
+            agent.frame()
+        elif entry == 'start':
+            agent.start_stream()
+        elif entry == 'recover':
+            agent.recover_frame(spec)
+        elif entry == 'stream_start':
+            agent.call(entry, **protocol.stream_request(spec))
+        elif entry == 'stream_stop':
+            agent.call(entry, generation=spec.generation.hex())
+        elif entry == 'stream_input':
+            agent.call(entry, decision=protocol.decision_request(packet, 200), action='click', params={})
+        else:
+            agent.call(entry, dx=1, dy=-2, no_coalesce=True)
+    assert [r['cmd'] for r in requests()] == ['hello']
+    assert agent.connection_id is agent._hello is None
+
+
+@pytest.mark.parametrize('require_admin,elevated', [(True, True), (False, True), (False, False)])
+def test_bound_input_accepts_two_connections_to_one_instance(peer, streaming_agent, require_admin, elevated):
+    queue, _, _ = peer
+    agent, hello, window, _, policy = streaming_agent
+    policy['elevate'] = require_admin
+    hello['elevated'] = window['elevated'] = elevated
+    control = queue(hello, window, STARTED, STOPPED)
+    business = queue(hello, window, dict(ok=True))
+    with agent.start_stream() as stream:
+        packet = FramePacket(stream.spec, 1, 100, 110, 120, Mock())
+        agent.stream_input(stream, packet, 200, 'click', {}, check_current=Mock())
+        assert agent.connection_id is not stream._control.connection_id
+    agent.close()
+    assert control()[2]['pid'] == business()[2]['decision']['pid'] == 42
+
+
+@pytest.mark.parametrize('phase', ['start', 'input'])
+@pytest.mark.parametrize('change', [dict(elevated=False), dict(project='other'), dict(instance='other'), dict(pid=7)],
+                         ids=['elevation', 'project', 'instance', 'agent-pid'])
+def test_contradictory_window_identity_blocks_stream_dispatch(peer, streaming_agent, phase, change):
+    queue, _, _ = peer
+    agent, hello, window, *_ = streaming_agent
+    invalid = dict(window, **change)
+    if phase == 'start':
+        requests = queue(hello, invalid, STARTED, STOPPED)
+    else:
+        queue(hello, window, STARTED, STOPPED)
+        requests = queue(hello, invalid, dict(ok=True))
+    with pytest.raises((protocol.AgentError, StreamStopped)):
+        with agent.start_stream() as stream:
+            if phase == 'input':
+                packet = FramePacket(stream.spec, 1, 100, 110, 120, Mock())
+                agent.stream_input(stream, packet, 200, 'click', {}, check_current=Mock())
+    agent.close()
+    assert [r['cmd'] for r in requests()] == ['hello', 'window_info']
+
+
+@pytest.mark.parametrize('change', ['token', 'instance', 'session', 'elevation'])
+def test_recheck_identity_after_task_guard_before_native_input(peer, streaming_agent, monkeypatch, change):
+    from ok.child_session import win_api
+
+    queue, _, _ = peer
+    agent, hello, window, state, policy = streaming_agent
+    if change == 'elevation':
+        policy['elevate'] = hello['elevated'] = window['elevated'] = False
+    queue(hello, window, STARTED, STOPPED)
+    business = queue(hello, window, dict(ok=True))
+
+    def check_current():
+        if change == 'elevation':
+            policy['elevate'] = True
+        elif change == 'session':
+            monkeypatch.setattr(win_api, 'child_session_id', lambda: 3)
+        else:
+            state[change] = 'replacement'
+
+    with agent.start_stream() as stream:
+        packet = FramePacket(stream.spec, 1, 100, 110, 120, Mock())
+        with pytest.raises((protocol.AgentError, StreamStopped)):
+            agent.stream_input(stream, packet, 200, 'move_relative_native',
+                               dict(dx=1, dy=-2, no_coalesce=True), check_current=check_current)
+    agent.close()
+    assert [r['cmd'] for r in business()] == ['hello', 'window_info']
+
+
+@pytest.mark.parametrize('phase', ['mapping', 'first_frame', 'heartbeat'])
+def test_control_connection_cannot_keep_an_ordinary_stream_after_policy_change(peer, streaming_agent, phase):
+    queue, frames, connect = peer
+    agent, hello, window, _, policy = streaming_agent
+    policy['elevate'] = hello['elevated'] = window['elevated'] = False
+    requests = queue(hello, window, STARTED, *([RUNNING] if phase == 'heartbeat' else []), STOPPED)
+    invalidated = Mock()
+
+    def require_admin(*args, **kwargs):
+        policy['elevate'] = True
+        return frames
+
+    if phase == 'mapping':
+        FrameStream.create.side_effect = require_admin
+    elif phase == 'first_frame':
+        frames.wait_next.side_effect = require_admin
+    with pytest.raises((protocol.AgentError, StreamStopped)):
+        with agent.start_stream(on_invalidated=invalidated) as stream:
+            if phase == 'heartbeat':
+                require_admin()
+                stream.status()
+                stream.check_running()
+    invalidated.assert_called_once_with()
+    frames.close.assert_called()
+    assert connect.call_count == 1
+    if phase == 'mapping':
+        assert [r['cmd'] for r in requests()] == ['hello', 'window_info']
+
+
+def test_direct_bound_click_requires_input_capability_on_business_socket(peer):
+    queue, _, _ = peer
+    requests = queue(HELLO, dict(ok=True))
+    agent = client.AgentClient('project')
+    packet = FramePacket(StreamSpec(2, 42, 17, 3, 1), 1, 100, 110, 120, Mock())
+    try:
+        with pytest.raises(protocol.AgentError):
+            agent.call('stream_input', action='click', params={}, decision=protocol.decision_request(packet, 200))
+    finally:
+        agent.close()
+    assert [r['cmd'] for r in requests()] == ['hello']
+
+
 @pytest.mark.parametrize('reply', [
     {'ok': True, 'error': 'rejected'}, {'error': True}, {'ok': True, 'unknown': []},
     ({'ok': True}, b'unexpected'), {'ok': 1}, {'ok': True, 'unknown': True}, {},
