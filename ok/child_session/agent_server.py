@@ -191,9 +191,10 @@ class GameWindow:
                     return root
         return hwnd
 
-    def client_size(self):
+    def client_size(self, hwnd=None):
         import win32gui
-        hwnd = self.hwnd
+        if hwnd is None:
+            hwnd = self.hwnd
         if not hwnd:
             return 0, 0
         left, top, right, bottom = win32gui.GetClientRect(hwnd)
@@ -365,7 +366,7 @@ class Agent:
         hwnd = self.window.hwnd
         info = dict(self._identity(), hwnd=hwnd, exists=bool(hwnd))
         if hwnd:
-            width, height = self.window.client_size()
+            width, height = self.window.client_size(hwnd)
             foreground = win32gui.GetForegroundWindow()
             info.update(target_pid=win32process.GetWindowThreadProcessId(hwnd)[1],
                         title=win32gui.GetWindowText(hwnd), width=width, height=height,
