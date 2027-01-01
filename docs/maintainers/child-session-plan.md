@@ -125,9 +125,15 @@ removes an old Run entry.
 - Windows agent identity: `hello`, `ping` and `window_info` replies and the
   `retire_idle` exchange use `agent_pid`. The host checks it against `pid` in
   `<key>.agent.json`. In a `window_info` reply, `pid` identifies the target
-  window's owner process and is omitted when no window exists. Older agents
-  that omit process and project identity can still report status, but cannot
-  confirm an `expected_window` or be retired automatically.
+  window's owner process and is omitted when no window exists. The same
+  process ID is used for `StreamSpec.pid` and `expected_window`.
+- MindXL compatibility is selected independently on each connection. The host
+  recognizes the `3.0.39+mindxl.1` and `.2` handshake and translates the old
+  agent `pid` and window `target_pid` before validation. Idle retirement uses
+  the control connection's original wire format. The first streaming agents
+  (`3.0.38+mindxl.1`) reported only the window owner in `window_info.pid`.
+  Agents without a window PID cannot confirm an `expected_window`. Agents
+  without an instance ID cannot be retired automatically.
 - Commands: `hello`, `find_window`, `window_info`, `launch(path, args)`, `frame`,
   `click`, `mouse_down/up`, `move`, `scroll`, `key_down/up`, `send_key`, `input_text`,
   `swipe`, `shutdown`. Failures return an error message the host logs and raises.

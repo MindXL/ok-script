@@ -150,6 +150,12 @@ the process that owns the target window and `agent_pid` identifies the agent.
 If the agent reports no target PID, the check fails before `before_send` runs.
 Omit `expected_window` to skip this observation when launching an application.
 
+MindXL clients expose the same window `pid` in `window_info`, `StreamSpec.pid`
+and the second element of `expected_window`. When upgrading from
+`3.0.39+mindxl.1` or `.2`, change application reads of `target_pid` to `pid`
+and reads of the agent's process ID to `agent_pid`. The updated client can
+read those older agents. Upgrade the host before starting a new agent.
+
 After encoding and verifying the agent and elevation policy, the client calls
 `before_send()` at most once under the connection lock. This optional callback
 must be synchronous and brief. Check cancellation, device ownership and
