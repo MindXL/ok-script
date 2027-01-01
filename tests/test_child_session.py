@@ -1893,6 +1893,16 @@ class TestAgentClientElevation(unittest.TestCase):
         self.assertTrue(self.client.call('click', x=1, y=2)['ok'])
         self.assertEqual(['hello', 'click'], self.sent_commands())
 
+    def test_sign_out_fallback_cannot_reuse_cached_identity_when_service_loses_session(self):
+        self.read.return_value = (dict(ok=True, session=42, elevated=True), None)
+        self.assertTrue(self.client.call('ping')['ok'])
+        self.session.return_value = None
+        with patch('ok.child_session.win_api.logoff') as logoff:
+            self.assertFalse(host.sign_out_child_session(self.client))
+        logoff.assert_not_called()
+        self.assertEqual(['hello', 'ping'], self.sent_commands())
+        self.assertIsNone(self.client.connection_id)
+
     def test_invalid_handshake_closes_connection_before_business_request(self):
         valid = {'ok': True, 'session': 42, 'elevated': True}
         for reply in (dict(valid, ok=False), dict(valid, session=41), dict(valid, elevated='true'),
@@ -2739,6 +2749,72 @@ class TestChildSessionTabRecovery(unittest.TestCase):
         self.assertFalse(tab._agent_responded)
         self.assertTrue(tab.agent_timeout.isActive())
         self.assertIsNone(tab._agent_launch_error)
+
+    def test_busy_recovery_expires_fallback_and_ignores_late_success(self):
+        from ok.child_session import recovery
+
+        tab = self.start_pending_session()
+        tab.view.is_connected = True
+        guard = tab._startup_guard
+        generation = tab._launch_generation
+        client = tab.device_manager.child_session_client()
+        client.probe.return_value = dict(session=42, elevated=False, retire_idle=True)
+        with patch('ok.child_session.win_api.child_session_id', return_value=42), \
+                patch.object(recovery, 'retire_idle', side_effect=recovery.AgentBusy('busy')) as retire, \
+                patch('ok.child_session.launcher.launch_agent_in_session') as launch:
+            tab._launch_agent_worker(generation, True)
+            retire.assert_called_once()
+            launch.assert_not_called()
+        error = tab._agent_launch_error
+        self.assertTrue(error)
+        tab._on_agent_timeout()
+        tab._apply_status(dict(generation=generation, session=42, agent=dict(session=42, elevated=True)))
+        self.assertEqual(error, tab._agent_launch_error)
+        self.assertFalse(tab._agent_ready)
+        guard.restore.assert_called_once()
+        host.remove_autostart.assert_called_once_with(tab.project)
+        self.assertFalse(tab.agent_timeout.isActive())
+
+    def test_agent_loss_revokes_the_active_capture_stream(self):
+        self.assert_stream_revoked('agent_lost')
+
+    def test_disconnect_revokes_the_active_capture_stream(self):
+        self.assert_stream_revoked('disconnect')
+
+    def test_disposal_revokes_the_active_capture_stream(self):
+        self.assert_stream_revoked('dispose')
+
+    def assert_stream_revoked(self, reason):
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
+
+        tab = self.make_tab()
+        tab.view.is_connected = True
+        tab._apply_status(dict(session=42, agent=dict(session=42, elevated=True)))
+        self.assertTrue(tab._agent_ready)
+        manager = DeviceManager.__new__(DeviceManager)
+        manager.executor = None
+        manager.uses_child_session = Mock(return_value=True)
+        client = manager._child_session_client = Mock()
+        event = ExitEvent()
+        window = ChildSessionWindow(client, event)
+        capture = manager.capture_method = ChildSessionCaptureMethod(client, window, event)
+        self.addCleanup(capture.close)
+        tab.device_manager = manager
+        invalidated = Mock()
+        stream = capture.start_stream(cancelled=ExitEvent(), on_invalidated=invalidated)
+        if reason == 'agent_lost':
+            client.connection_id = None
+            tab._apply_status(dict(session=42, agent=None))
+        elif reason == 'disconnect':
+            tab.view.is_connected = False
+            tab._on_disconnected(1)
+        else:
+            tab.dispose()
+        self.assertFalse(tab._agent_ready)
+        invalidated.assert_called_once_with()
+        stream.close.assert_called_once_with()
+        with self.assertRaises(StreamStopped):
+            capture.update_stream_size(stream, np.zeros((2, 3, 3), np.uint8))
 
     def test_timeout_during_ping_prevents_dispatch_and_discards_stale_success(self):
         tab = self.start_pending_session()

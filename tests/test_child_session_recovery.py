@@ -127,6 +127,51 @@ def test_local_work_prevents_retirement(pair, attr):
     assert not pair.agent.exit_event.is_set()
 
 
+def test_paused_executor_keeps_queued_work_busy_until_cancelled():
+    from test_executor_jobs import FakeOnetimeTask, make_test_executor
+
+    executor = make_test_executor(None, None)
+    queued = FakeOnetimeTask('queued')
+    executor.onetime_tasks.append(queued)
+    queued._enabled = True
+    assert executor.paused and executor.enqueue_onetime_task(queued)
+    with pytest.raises(recovery.AgentBusy):
+        recovery.require_idle(executor)
+    queued.disable()
+    assert executor.remove_onetime_task(queued)
+    recovery.require_idle(executor)
+
+
+def test_job_cannot_appear_idle_between_dequeue_and_execution(monkeypatch):
+    from test_executor_jobs import make_test_executor
+
+    executor = make_test_executor(None, None)
+    dequeued, resume = threading.Event(), threading.Event()
+    run_job = executor._run_job
+    action = Mock()
+
+    def begin(job):
+        dequeued.set()
+        assert resume.wait(5)
+        run_job(job)
+
+    monkeypatch.setattr(executor, '_run_job', begin)
+    monkeypatch.setattr('ok.task.TaskExecutor.prevent_sleeping', Mock())
+    job = executor.submit(action)
+    try:
+        assert dequeued.wait(2)
+        with pytest.raises(recovery.AgentBusy):
+            recovery.require_idle(executor)
+    finally:
+        executor.cancel_job(job)
+        resume.set()
+        executor.stop()
+        executor.thread.join(3)
+        assert not executor.thread.is_alive()
+    action.assert_not_called()
+    recovery.require_idle(executor)
+
+
 @pytest.mark.parametrize('command', ['frame', 'stream_recover_frame', 'click', 'ping'])
 def test_connected_client_and_inflight_work_prevent_retirement(pair, command):
     started, resume = threading.Event(), threading.Event()
