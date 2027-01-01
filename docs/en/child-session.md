@@ -121,7 +121,7 @@ The client snapshots scalar parameters before waiting for the connection.
 It never connects or retries on this path. With `expected_window` it first
 requests fresh window information on that connection and checks focus, session,
 target process, handle and client size. Older agents without `target_pid` fail
-this check. The `pid` field identifies the agent. Omitting `expected_window`
+this check. The `agent_pid` field identifies the agent. Omitting `expected_window`
 skips this observation, for example when launching an application.
 
 After encoding and verifying the agent and elevation policy, the client calls
