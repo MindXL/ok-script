@@ -3,7 +3,8 @@
 Each request is one JSON line. Each reply is one JSON line; when it has ``len`` > 0,
 that many bytes of payload follow (a raw BGR frame). The first request on a connection
 must be ``hello`` with the agent's token. Windows status and idle retirement
-messages identify the agent process with ``agent_pid``.
+messages identify the agent process with ``agent_pid``. When a target window
+exists, ``window_info`` reports its owner process as ``pid``.
 
 Both sessions belong to the same Windows user, so they share ``%LOCALAPPDATA%``:
 - ``<key>.agent.json`` — written by the agent: port, token, pid, session, elevated.

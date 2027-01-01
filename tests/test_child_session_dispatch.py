@@ -65,7 +65,7 @@ def wire(monkeypatch):
     import ok.child_session as package
 
     state = SimpleNamespace(info=dict(pid=5, port=123, token='auth', session=2, instance='first'),
-                            target=dict(exists=True, foreground=True, target_pid=3, hwnd=4, width=17, height=11),
+                            target=dict(exists=True, foreground=True, pid=3, hwnd=4, width=17, height=11),
                             status=dict(ok=True, agent_pid=5, session=2, elevated=True,
                                         project=protocol.project_key('project')),
                             writes=[], received=[], effects=[], after_effect=Mock(), window=Mock(),
@@ -111,7 +111,8 @@ class Pause:
 def test_matching_pid_cannot_substitute_for_agent_pid(wire, cmd, invalid):
     if cmd != 'hello':
         wire.agent.call('ping')
-    wire.status['pid'] = wire.info['pid']
+    reply = wire.target if cmd == 'window_info' else wire.status
+    reply['pid'] = wire.info['pid']
     if invalid == 'missing':
         del wire.status['agent_pid']
     else:
@@ -126,7 +127,7 @@ def test_matching_pid_cannot_substitute_for_agent_pid(wire, cmd, invalid):
 def test_window_pid_does_not_change_the_authenticated_agent(wire):
     wire.agent.call('ping')
     connection = wire.agent.connection_id
-    wire.status['pid'] = 99
+    wire.target['pid'] = 99
     window = wire.agent.call('window_info')
     assert window['pid'] == 99 and window['agent_pid'] == wire.info['pid']
     wire.agent.call('click', expected_connection=connection)

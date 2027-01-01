@@ -557,16 +557,20 @@ def test_window_info_reports_target_pid_separately_from_agent_identity(pair, mon
     pair.agent.window.client_size.return_value = (800, 600)
     info = pair.agent.window_info()
     assert info['agent_pid'] == os.getpid()
-    assert (info['target_pid'], info['hwnd'], info['width'], info['height']) == (1234, 1, 800, 600)
+    assert 'target_pid' not in info
+    assert (info['pid'], info['hwnd'], info['width'], info['height']) == (1234, 1, 800, 600)
     pair.agent.window.client_size.assert_called_once_with(1)
     pair.agent.window.hwnd = 0
-    assert 'target_pid' not in pair.agent.window_info()
+    empty = pair.agent.window_info()
+    assert empty['agent_pid'] == os.getpid()
+    assert 'pid' not in empty and 'target_pid' not in empty
     lookup.assert_called_once_with(1)
 
 
 def test_authorized_press_and_unconditional_release_share_the_agent_socket(pair, monkeypatch):
     monkeypatch.setattr(host, 'settings', lambda: {'elevate': False})
-    monkeypatch.setattr('win32process.GetWindowThreadProcessId', lambda hwnd: (8, 1234))
+    lookup = Mock(return_value=(8, 1234))
+    monkeypatch.setattr('win32process.GetWindowThreadProcessId', lookup)
     monkeypatch.setattr('win32gui.GetWindowText', lambda hwnd: 'target')
     monkeypatch.setattr('win32gui.GetForegroundWindow', lambda: 1)
     metrics = Mock()
@@ -582,6 +586,10 @@ def test_authorized_press_and_unconditional_release_share_the_agent_socket(pair,
     assert client.call_once('key_down', **params)['ok']
     pair.agent.input.key_down.assert_called_once_with(1, 'a')
     assert pair.agent._held
+    lookup.return_value = (8, 5678)
+    with pytest.raises(AgentError, match='target changed'):
+        client.call_once('key_down', **params)
+    lookup.return_value = (8, 1234)
     pair.agent.window.client_size.return_value = (640, 480)
     with pytest.raises(AgentError, match='target changed'):
         client.call_once('key_down', **params)

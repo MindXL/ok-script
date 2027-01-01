@@ -302,7 +302,7 @@ class AgentClient:
 
     def _confirm_window(self, expected):
         info, payload = self._exchange('window_info')
-        target = tuple(info.get(k) for k in ('session', 'target_pid', 'hwnd', 'width', 'height'))
+        target = tuple(info.get(k) for k in ('session', 'pid', 'hwnd', 'width', 'height'))
         if (payload or 'error' in info or info.get('exists') is not True or info.get('foreground') is not True
                 or any(type(value) is not int for value in target) or target != expected):
             raise AgentError('child-session target changed or lost focus')
@@ -312,7 +312,8 @@ class AgentClient:
                   before_send: Callable[[], None] | None = None) -> dict:
         """Submit one Windows input or launch on an already authenticated connection.
 
-        Optionally recheck (session, target_pid, hwnd, width, height) and focus.
+        Optionally recheck (session, pid, hwnd, width, height) and focus.
+        The PID belongs to the process that owns the target window.
         The synchronous callback runs at most once under the connection lock.
         It must return None or raise, without blocking or calling a client.
         Revocation can still prevent the write after authorization is consumed.

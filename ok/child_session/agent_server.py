@@ -278,7 +278,7 @@ class Agent:
         if hwnd:
             width, height = self.window.client_size(hwnd)
             foreground = win32gui.GetForegroundWindow()
-            info.update(target_pid=win32process.GetWindowThreadProcessId(hwnd)[1],
+            info.update(pid=win32process.GetWindowThreadProcessId(hwnd)[1],
                         title=win32gui.GetWindowText(hwnd), width=width, height=height,
                         foreground=foreground == hwnd,
                         foreground_window=None if foreground == hwnd else {
