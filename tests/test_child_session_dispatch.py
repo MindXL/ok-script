@@ -36,7 +36,7 @@ class Peer:
         request, payload = protocol.read_message(io.BytesIO(data), allow_payload=False)
         cmd = request['cmd']
         state.received.append(cmd)
-        identity = dict(ok=True, pid=5, instance=state.info['instance'], session=2, elevated=True,
+        identity = dict(ok=True, agent_pid=5, instance=state.info['instance'], session=2, elevated=True,
                         project=protocol.project_key('project'))
         if cmd in ('hello', 'ping'):
             if cmd == 'hello':
