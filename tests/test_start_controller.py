@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import ok.ui.qt.StartController as start_controller_module
+from ok.child_session import protocol
 from ok.ui.qt.StartController import StartController
 from ok.util.gpu_driver_settings import GpuDriverPostProcessing
 
@@ -82,13 +83,15 @@ class TestStartController(unittest.TestCase):
         client.wait_until_reachable = Mock(return_value=False)
         with patch.object(start_controller_module, 'og') as og, \
                 patch.object(start_controller_module, 'communicate') as signals, \
-                patch('socket.create_connection'), patch('ok.child_session.protocol.send_message') as send, \
+                patch('socket.create_connection') as connect, \
                 patch('ok.child_session.protocol.read_message', return_value=(dict(info, ok=True), None)):
             og.device_manager.child_session_client.return_value = client
             og.device_manager.hwnd_window = None
             og.device_manager.get_exe_path.return_value = r'C:\app.exe'
             started = controller._start_child_session({'device': 'windows'})
-        self.assertNotIn('launch', [call.args[1]['cmd'] for call in send.call_args_list])
+        writes = connect.return_value.sendall.call_args_list
+        commands = [protocol.parse_message_line(call.args[0])['cmd'] for call in writes]
+        self.assertNotIn('launch', commands)
         self.assertFalse(started)
         signals.child_session_connect.emit.assert_called_once()
 
