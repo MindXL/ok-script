@@ -53,6 +53,8 @@ class AgentClient:
         self._sock: socket.socket | None = None
         self._reader: BinaryIO | None = None
         self._agent = None
+        # Preserve the last WTS-verified identity across a socket close for sign-out only.
+        self._verified_agent = None
         self._hello = None
         # Order revocation and admission without holding this lock across I/O.
         self._dispatch_lock = threading.Lock()
@@ -63,6 +65,12 @@ class AgentClient:
     def agent_info(self):
         """The agent's state file (port, pid, session, elevated), or None."""
         return protocol.read_json(protocol.agent_file(self.project_dir))
+
+    @property
+    def verified_session(self):
+        """Snapshot the last verified sign-out target without waiting for a pending call."""
+        agent = self._verified_agent
+        return agent.session if agent is not None else None
 
     def invalidate_connection(self):
         """Cancel pending commands. A write already admitted may still take effect."""
@@ -120,42 +128,61 @@ class AgentClient:
         return _AgentIdentity(info['pid'], info['port'], info['token'], info['session'],
                               host.settings().get('elevate', True) is not False, info.get('instance'))
 
-    def _validate_status(self, reply, identity, *, window=False):
+    def _check_session(self, identity, session, *, sign_out=False):
+        if type(session) is int and session == identity.session:
+            return
+        # TermService may be down. Never infer the target from a state file alone.
+        if session is None and sign_out and self._verified_agent == identity:
+            return
+        if session is not None:
+            self._verified_agent = None
+        raise AgentNotReady('Windows child session changed')
+
+    def _validate_status(self, reply, identity, *, window=False, sign_out=False):
         from ok.child_session import win_api
         hello = self._hello
         session = win_api.child_session_id()
-        if (type(session) is not int or session != identity.session or self._identity() != identity
+        if (self._identity() != identity
                 or not isinstance(reply, dict) or reply.get('instance') != identity.instance
                 or (identity.instance is not None and ('project' not in reply or 'agent_pid' not in reply))
                 or reply.get('unknown', False) is not False
                 or (hello is not None and reply.get('elevated') is not hello.get('elevated'))):
+            self._verified_agent = None
             raise AgentNotReady('child session, agent or elevation requirement changed')
-        issue = protocol.agent_issue(reply, session, self.project_dir, identity.require_admin,
+        issue = protocol.agent_issue(reply, identity.session, self.project_dir, identity.require_admin,
                                      agent_pid=identity.agent_pid, window=window)
+        if issue:
+            self._verified_agent = None
+        self._check_session(identity, session, sign_out=sign_out)
         self._check_generation(self._socket_generation)
         if issue:
             error = AgentNotReady(issue, reply)
             if (identity.require_admin and reply.get('elevated') is False and reply.get('retire_idle') is True
                     and isinstance(identity.instance, str) and identity.instance
                     and reply.get('agent_pid') == identity.agent_pid and 'project' in reply
-                    and protocol.agent_issue(reply, session, self.project_dir, False,
+                    and protocol.agent_issue(reply, identity.session, self.project_dir, False,
                                              agent_pid=identity.agent_pid) is None):
                 error.status['retire_idle'] = True
             raise error
+        self._verified_agent = identity
 
-    def _connect(self):
+    def _connect(self, *, sign_out=False, expected_session=None):
         from ok.child_session import win_api
 
         generation = self._generation
         identity = self._identity()
         self._check_generation(generation)
+        if identity != self._verified_agent:
+            self._verified_agent = None
         if identity is None:
             self.close()
             raise AgentError('child-session agent is not running')
+        if expected_session is not None and (type(expected_session) is not int
+                                             or identity.session != expected_session):
+            self._verified_agent = None
+            raise AgentNotReady('sign-out target session changed')
         if self._sock is not None and self._agent == identity and self._socket_generation == self._generation:
-            if win_api.child_session_id() != identity.session:
-                self.close()
-                raise AgentNotReady('Windows child session changed')
+            self._check_session(identity, win_api.child_session_id(), sign_out=sign_out)
             return
         self.close()
         self._socket_generation = self._generation
@@ -168,7 +195,7 @@ class AgentClient:
             self._reader = self._sock.makefile('rb')
             reply, _ = self._exchange('hello', token=identity.token, require_admin=identity.require_admin,
                                       version=protocol.PROTOCOL_VERSION)
-            self._validate_status(reply, identity)
+            self._validate_status(reply, identity, sign_out=sign_out)
             with self._dispatch_lock:
                 self._check_generation(self._socket_generation)
                 self._hello = reply
@@ -180,19 +207,19 @@ class AgentClient:
         logger.info(f'connected to child-session agent, agent_pid={identity.agent_pid} session={identity.session} '
                     f'elevated={reply.get("elevated")}')
 
-    def _check_agent(self):
+    def _check_agent(self, *, sign_out=False):
         identity = self._agent
         if identity is None or self.connection_id is None or self._sock is None:
             raise AgentNotReady('missing authenticated agent identity')
-        self._validate_status(self._hello, identity)
+        self._validate_status(self._hello, identity, sign_out=sign_out)
 
     def _prepare(self, cmd, params):
         # Even serialization can yield. Finish fallible preparation before
         # admitting a write so a local failure is never an unknown outcome.
         try:
             data = protocol._encode_message(dict(params, cmd=cmd))
-            if self.windows_session and cmd != 'hello':
-                self._check_agent()
+            if self.windows_session and (cmd != 'hello' or self._agent is not None):
+                self._check_agent(sign_out=cmd == 'sign_out')
         except (OSError, TypeError, ValueError, OverflowError, RecursionError) as exc:
             raise AgentError(f'child-session {cmd} preparation failed') from exc
         return data
@@ -212,7 +239,7 @@ class AgentClient:
             # but cannot replace the socket or discard an input acknowledgement.
             sock.sendall(data)
             reply, payload = protocol.read_message(self._reader, allow_payload=cmd == 'frame')
-            if self.windows_session and cmd in ('ping', 'window_info'):
+            if self.windows_session and self._agent is not None and cmd in ('hello', 'ping', 'window_info'):
                 self._validate_status(reply, self._agent, window=cmd == 'window_info')
             elif self.windows_session and cmd == 'frame':
                 self._check_agent()
@@ -246,7 +273,10 @@ class AgentClient:
                 raise AgentNotReady('child-session agent changed before release')
             for attempt in range(1, attempts + 1):
                 try:
-                    self._connect()
+                    if self.windows_session and cmd == 'sign_out':
+                        self._connect(sign_out=True, expected_session=kwargs.pop('expected_session', None))
+                    else:
+                        self._connect()
                     if pinned:
                         self._check_generation(generation)
                     if release_owner is not None and self._agent != release_owner:
