@@ -1,0 +1,108 @@
+name: Validate macOS ChildSession
+
+on:
+  push:
+    branches: [ci/macos-validation]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: github.repository == 'MindXL/ok-script' && !github.event.deleted
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      # Keep the workflow on the CI branch and test the exact upstream fix.
+      TARGET_SHA: 2dd7f3e316c7d65fdb62e5de4e7409dc35cb8360
+      OK_SCRIPT_BUILD_VERSION: 0.0.0+local
+      QT_QPA_PLATFORM: offscreen
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          architecture: arm64
+
+      - name: Verify the revision and native toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          echo "Testing [$TARGET_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$TARGET_SHA)" >> "$GITHUB_STEP_SUMMARY"
+          sw_vers
+          swiftc --version
+          python -I - <<'PY'
+          import platform
+          import sys
+          print(sys.version, platform.platform())
+          assert sys.platform == "darwin" and platform.machine() == "arm64"
+          assert sys.version_info[:2] == (3, 12)
+          PY
+
+      - name: Install the package and macOS dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          python -m pip install '.[default,macos,qt]' opencv-python pytest
+          python -m pip check
+
+      - name: Check installed imports and platform selection
+        run: |
+          cd "$RUNNER_TEMP"
+          python -I - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+          import os
+          import sys
+          import ok
+          from ok.child_session.macos_agent import MacOSAgentClient
+          from ok.device.DeviceManager import DeviceManager
+          from ok.util.os_support import IS_MACOS, IS_WINDOWS
+
+          print("Installed package", ok.__file__)
+          assert Path(ok.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          assert version("ok-script") == os.environ["OK_SCRIPT_BUILD_VERSION"]
+          assert IS_MACOS and not IS_WINDOWS
+          manager = DeviceManager.__new__(DeviceManager)
+          manager.child_session_config = {"socket_path": "/tmp/unused.sock", "agent_uid": 502}
+          manager.macos_window_config = {"bundle_identifiers": ["org.example.fixture"]}
+          assert isinstance(manager.child_session_client(), MacOSAgentClient)
+          assert not {"ok.child_session.host", "ok.child_session.win_api", "ok.child_session.launcher"} & sys.modules.keys()
+          PY
+
+      - name: Run macOS, Quartz, ScreenCaptureKit and Swift integration tests
+        env:
+          OK_TEST_SWIFT: "1"
+        run: |
+          cd "$RUNNER_TEMP"
+          python -I -m pytest -q -ra --junitxml=macos.xml \
+            "$GITHUB_WORKSPACE"/tests/test_macos*.py \
+            "$GITHUB_WORKSPACE"/tests/test_quartz*.py \
+            "$GITHUB_WORKSPACE"/tests/test_screencapturekit*.py
+          python -I - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("macos.xml").findall(".//testcase")
+          skipped = [case.get("name") for case in cases if case.find("skipped") is not None]
+          assert not skipped, f"Unexpected skips on macOS: {skipped}"
+          assert any(case.get("name") == "test_swift_socket_and_isolation" for case in cases), "Missing Swift test"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"Passed {len(cases)} tests including Swift socket isolation.", file=summary)
+          PY
+
+      - name: Build and verify the standalone Swift agent
+        run: OK_AGENT_OUT_DIR="$RUNNER_TEMP/agent" bash macos_child_agent/build.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: macos-tests-${{ env.TARGET_SHA }}
+          path: ${{ runner.temp }}/macos.xml
+          if-no-files-found: warn
