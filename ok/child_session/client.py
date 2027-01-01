@@ -450,7 +450,8 @@ class AgentClient:
                 type(expected_window) is not tuple or len(expected_window) != 5
                 or any(type(v) is not int or v <= 0 for v in expected_window)):
             raise AgentError('invalid expected_window')
-        values = authorization.snapshot(cmd, params)
+        size = expected_window[3:] if expected_window is not None else None
+        values = authorization.snapshot(cmd, params, size=size)
         with self._lock:
             sock = self._require_connection(expected_connection)
             try:
