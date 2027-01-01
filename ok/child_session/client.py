@@ -29,6 +29,12 @@ class _AgentIdentity:
     instance: str | None
 
 
+@dataclass(frozen=True)
+class _VerifiedAgent:
+    identity: _AgentIdentity
+    elevated: bool
+
+
 class AgentNotReady(AgentError):
     """An agent answered, but cannot be used for business commands."""
 
@@ -70,7 +76,7 @@ class AgentClient:
     def verified_session(self):
         """Snapshot the last verified sign-out target without waiting for a pending call."""
         agent = self._verified_agent
-        return agent.session if agent is not None else None
+        return agent.identity.session if agent is not None else None
 
     def invalidate_connection(self):
         """Cancel pending commands. A write already admitted may still take effect."""
@@ -132,7 +138,8 @@ class AgentClient:
         if type(session) is int and session == identity.session:
             return
         # TermService may be down. Never infer the target from a state file alone.
-        if session is None and sign_out and self._verified_agent == identity:
+        verified = self._verified_agent
+        if session is None and sign_out and verified is not None and verified.identity == identity:
             return
         if session is not None:
             self._verified_agent = None
@@ -142,11 +149,15 @@ class AgentClient:
         from ok.child_session import win_api
         hello = self._hello
         session = win_api.child_session_id()
+        # A reconnect clears hello, but sign-out still requires the last verified elevation.
+        verified = self._verified_agent
         if (self._identity() != identity
                 or not isinstance(reply, dict) or reply.get('instance') != identity.instance
                 or (identity.instance is not None and ('project' not in reply or 'agent_pid' not in reply))
                 or reply.get('unknown', False) is not False
-                or (hello is not None and reply.get('elevated') is not hello.get('elevated'))):
+                or (hello is not None and reply.get('elevated') is not hello.get('elevated'))
+                or (verified is not None and verified.identity == identity
+                    and reply.get('elevated') is not verified.elevated)):
             self._verified_agent = None
             raise AgentNotReady('child session, agent or elevation requirement changed')
         issue = protocol.agent_issue(reply, identity.session, self.project_dir, identity.require_admin,
@@ -156,15 +167,8 @@ class AgentClient:
         self._check_session(identity, session, sign_out=sign_out)
         self._check_generation(self._socket_generation)
         if issue:
-            error = AgentNotReady(issue, reply)
-            if (identity.require_admin and reply.get('elevated') is False and reply.get('retire_idle') is True
-                    and isinstance(identity.instance, str) and identity.instance
-                    and reply.get('agent_pid') == identity.agent_pid and 'project' in reply
-                    and protocol.agent_issue(reply, identity.session, self.project_dir, False,
-                                             agent_pid=identity.agent_pid) is None):
-                error.status['retire_idle'] = True
-            raise error
-        self._verified_agent = identity
+            raise AgentNotReady(issue, reply)
+        self._verified_agent = _VerifiedAgent(identity, reply['elevated'])
 
     def _connect(self, *, sign_out=False, expected_session=None):
         from ok.child_session import win_api
@@ -172,7 +176,7 @@ class AgentClient:
         generation = self._generation
         identity = self._identity()
         self._check_generation(generation)
-        if identity != self._verified_agent:
+        if self._verified_agent is not None and identity != self._verified_agent.identity:
             self._verified_agent = None
         if identity is None:
             self.close()
@@ -365,7 +369,11 @@ class AgentClient:
             if stopped():
                 return False
             # Each platform validates its own handshake and ping.
-            if self.try_call('ping') is not None:
+            status = self.probe()
+            # Only an authenticated report from the expected agent can require manual retry.
+            if status and status.get('error') == protocol.ADMIN_REQUIRED:
+                return False
+            if status is not None and status.get('_connection') is not None:
                 return time.monotonic() < deadline and not stopped()
             time.sleep(1)
         return False

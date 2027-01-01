@@ -102,9 +102,9 @@ class ChildSessionWindow:
     def is_foreground(self) -> bool:
         return bool(self.info().get('foreground'))
 
-    def bring_to_front(self) -> bool:
+    def bring_to_front(self, *, expected_connection=None) -> bool:
         try:
-            return bool(self.client.call('front').get('ok'))
+            return bool(self.client.call('front', expected_connection=expected_connection).get('ok'))
         except AgentError as e:
             logger.warning(f'child session bring_to_front failed: {e}')
             return False
