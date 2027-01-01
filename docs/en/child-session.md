@@ -146,6 +146,14 @@ and seconds for timing fields, including `swipe` duration. For `launch`, pass
 of authorization by calling `client.call("key_up", key=...)` or
 `client.call("mouse_up", key=...)` in a `finally` block.
 
+For `key_down` and `send_key` use a single character, a Windows pynput key
+name, an agent alias such as `lctrl` or a supported mouse side button.
+Absolute coordinates start at zero. With a known client size, both axes must
+fall inside the window. For `click`, `mouse_down` and `scroll`, omit both
+coordinates or pass `(-1, -1)` to use the current pointer. Relative deltas
+and wheel amounts remain signed. Invalid keys or coordinates fail before
+the callback or any window probe.
+
 ## Limitations
 
 - Tasks that call Win32 functions or Pynput on the host directly (for example to
