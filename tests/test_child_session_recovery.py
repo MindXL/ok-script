@@ -201,6 +201,21 @@ def test_shutdown_drains_idle_reader_and_releases_owned_inputs(pair):
     assert not os.path.exists(pair.path)
 
 
+def test_shutdown_can_drain_a_partial_request_without_a_socket_wakeup(pair, monkeypatch):
+    with pair.connect() as sock, sock.makefile('rb') as reader:
+        # A pending Windows receive need not wake on shutdown from another
+        # thread. Leave the peer open until the server has drained the reader.
+        monkeypatch.setattr(socket.socket, 'shutdown', lambda *args: None)
+        protocol.send_message(sock, dict(cmd='hello', token=pair.agent.token))
+        sock.sendall(b'{"cmd":"ping"}\n{"cmd":"key_down","key":"a"}')
+        assert protocol.read_message(reader)[0]['ok']
+        assert protocol.read_message(reader)[0]['ok']
+        pair.agent._shutdown()
+        pair.join()
+    pair.agent.input.key_down.assert_not_called()
+    assert not pair.agent._connections
+
+
 @pytest.mark.parametrize('change', [dict(instance='new'), dict(token='new'), dict(session=43),
                                    dict(elevated=True), dict(project='other')])
 def test_shutdown_never_removes_a_replacement_publication(pair, change):

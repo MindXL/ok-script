@@ -3,6 +3,7 @@
 import ctypes
 import os
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -586,26 +587,48 @@ class Agent:
                 return
             self._connections.add(conn)
         try:
-            with conn, conn.makefile('rb') as reader:
-                self._serve_commands(conn, reader)
+            with conn:
+                self._serve_commands(conn)
         finally:
             with self._admission:
                 self._clients.discard(conn)
                 self._connections.discard(conn)
                 self._admission.notify_all()
 
-    def _serve_commands(self, conn, reader):
+    def _requests(self, conn):
+        # Windows shutdown may leave a synchronous receive pending. Poll
+        # between chunks, including when the peer only sent part of a line.
+        pending = bytearray()
+        while not self.exit_event.is_set():
+            timeout = conn.gettimeout()
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            while not self.exit_event.is_set():
+                wait = .5 if deadline is None else min(.5, deadline - time.monotonic())
+                if wait <= 0:
+                    raise socket.timeout('agent connection idle')
+                if select.select([conn], [], [], wait)[0]:
+                    break
+            else:
+                return
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            for part in chunk.splitlines(keepends=True):
+                if self.exit_event.is_set():
+                    return
+                pending.extend(part)
+                if part.endswith(b'\n'):
+                    yield protocol.parse_message_line(bytes(pending))
+                    pending.clear()
+
+    def _serve_commands(self, conn):
         authed = False
         legacy_window_pid = False
         control = False
         stream_input = False
         retiring = False
         try:
-            while not self.exit_event.is_set():
-                line = reader.readline()
-                if not line:
-                    return
-                req = protocol.parse_message_line(line)
+            for req in self._requests(conn):
                 cmd = req.pop('cmd', None)
                 if not authed:
                     if cmd != 'hello' or req.get('token') != self.token:
