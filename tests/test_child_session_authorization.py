@@ -1,5 +1,6 @@
 """Offline contract for the final Windows input authorization boundary."""
 
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
@@ -67,6 +68,7 @@ def test_read_management_and_release_commands_cannot_consume_authorization(conne
 
 @pytest.mark.parametrize('cmd,params', [
     ('click', {'key': 'invalid'}), ('click', []), ('click', {'cmd': 'quit'}), ('click', {'before_send': True}),
+    ('click', {'x': -2, 'y': 8}), ('move', {'x': 1, 'y': -1}),
     ('click', {'x': 1}), ('click', {'x': False, 'y': 2}), ('click', {'key': []}),
     ('input_text', {'text': '\ud800'}), ('input_text', {'text': {'nested': True}}),
     ('move', {'x': 1, 'y': 1 << 31}), ('move_relative', {'dy': 2}),
@@ -80,6 +82,59 @@ def test_invalid_parameters_never_consume_a_permit(connected, cmd, params):
     assert not isinstance(exc.value, InputOutcomeUnknown)
     connected.permit.assert_not_called()
     assert not connected.writes
+
+
+@pytest.mark.parametrize('cmd', ['send_key', 'key_down'])
+@pytest.mark.parametrize('key', ['not_a_key', 'ctrl+a', 'F25', ' enter ', 'mouse6', 'ab'])
+def test_unresolvable_key_does_not_reach_the_driver(connected, cmd, key):
+    with pytest.raises(AgentError, match='key'):
+        submit(connected, cmd, dict(key=key), expected_window=WINDOW)
+    connected.permit.assert_not_called()
+    assert not connected.writes
+
+
+@pytest.mark.parametrize('key', ['a', 'A', ' ', 'F24', 'sHift', 'lCTRL', 'Return', 'mouse4', 'XBUTTON2'])
+def test_preserve_agent_key_names_aliases_and_character_case(connected, key):
+    assert submit(connected, 'key_down', dict(key=key))['ok']
+    connected.permit.assert_called_once_with()
+    assert protocol.parse_message_line(connected.writes[-1][1])['key'] == key
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows keyboard names')
+def test_named_keys_agree_with_windows_driver():
+    from pynput.keyboard import Key
+    from ok.child_session import authorization
+    from ok.child_session.agent_input import KEY_MAP
+
+    assert authorization._WINDOWS_KEYS == set(Key.__members__)
+    for key in (*Key.__members__, *KEY_MAP):
+        assert authorization.snapshot('send_key', {'key': key}) == {'key': key}
+
+
+@pytest.mark.parametrize('cmd,params', [
+    ('click', dict(x=-2, y=8)), ('click', dict(x=-1, y=0)), ('mouse_down', dict(x=0, y=-1)),
+    ('scroll', dict(x=-2, y=-2, amount=-1)), ('move', dict(x=-1, y=-1)),
+    ('swipe', dict(from_x=0, from_y=-1, to_x=4, to_y=2)),
+    ('swipe', dict(from_x=0, from_y=1, to_x=-1, to_y=2)),
+    ('click', dict(x=17, y=0)), ('mouse_down', dict(x=0, y=11)), ('move', dict(x=17, y=10)),
+    ('scroll', dict(x=0, y=11, amount=1)), ('swipe', dict(from_x=0, from_y=1, to_x=1, to_y=11)),
+])
+def test_invalid_client_point_fails_before_window_probe(connected, cmd, params):
+    with pytest.raises(AgentError, match='coordinates'):
+        submit(connected, cmd, params, expected_window=WINDOW)
+    connected.permit.assert_not_called()
+    assert not connected.writes
+
+
+@pytest.mark.parametrize('cmd,params', [
+    ('click', {}), ('mouse_down', dict(x=-1, y=-1)), ('scroll', dict(x=-1, y=-1, amount=-2)),
+    ('move', dict(x=0, y=0)), ('swipe', dict(from_x=0, from_y=0, to_x=16, to_y=10)),
+    ('move_relative', dict(dx=-17, dy=-11)),
+])
+def test_preserve_cursor_sentinel_edges_and_relative_deltas(connected, cmd, params):
+    assert submit(connected, cmd, params, expected_window=WINDOW)['ok']
+    connected.permit.assert_called_once_with()
+    assert connected.effects == [cmd]
 
 
 @pytest.mark.parametrize('options', [
