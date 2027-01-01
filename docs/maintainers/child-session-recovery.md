@@ -81,6 +81,14 @@ stream.submit_input(packet, "move_relative_native", max_age=0.2,
 4. 回调后只复核本地状态和发送许可。撤销、暂停、换设备或帧过期都可能导致授权已消耗但未写入。授权不自动恢复。丢失输入回执时抛出 `InputOutcomeUnknown`，应用应重新观察结果，不能自动补发。
 5. 抬键、抬鼠标、停流和恢复不消耗业务授权。普通释放沿用 `client.call()`，流内释放用 `input_for()` 返回的交互对象。应用负责动作互斥、取消和结果确认。两个入口都返回 Agent 回执字典。
 
+### 任务帧失效与发送顺序
+
+执行器在切换取帧运行代次前撤销旧流的输入许可。流失效时也会撤销该许可。撤销只在 `_dispatch_lock` 内设置当前流的标记，不等待连接、回执或共享映射。新流有独立标记。
+
+- 撤销先于授权预检通过时，不调用 `before_send`。
+- 预检已通过，但撤销先于最终发送许可时，业务授权可能已消耗，旧动作不会写入。无回调的 `submit_input()` 和旧的 `input_for()` 同样受最终检查保护。
+- 发送先获准时，保留原有的回执处理，不重试。撤销标记不阻止已经排队的抬键和抬鼠标，断连和停流仍由原有清理路径处理。
+
 ### 2027-01-01 离线验证
 
 - 把相同的 `tests/test_child_session_dispatch.py` 和 `tests/test_child_session_recovery.py::test_revocation_during_final_process_check_cancels_retirement` 放入 `b908480` 的 Git 归档及修复工作区运行。33 例从 23 失败、10 通过变为全通过。内存对端分别记录原始写入、解码收包和模拟动作，用线程事件控制竞争。最终身份读取期间撤销的点击由一次调用、一次写入、一次收包、一次模拟执行变为一次调用、其余为零，返回 `AgentNotReady`。执行后撤销的原生移动保持各一次，有回执成功，丢回执为 `InputOutcomeUnknown`。控制和业务连接分别握手。模拟动作只证明主端允许写入，真实 Agent 仍可能拒绝。
