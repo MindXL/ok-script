@@ -39,6 +39,21 @@ def bench():
     return child_session_stream
 
 
+def test_target_check_distinguishes_agent_and_window_processes(bench, monkeypatch):
+    monkeypatch.setattr(bench.win_api, 'process_session_id', lambda pid: 2)
+    window = dict(hwnd=4, width=1280, height=720)
+    target = dict(window, pid=3)
+    client = MagicMock()
+    report = dict(window, foreground=True, session=2)
+    for identity in (dict(pid=3), dict(pid=7, project='agent', target_pid=3), dict(target_pid=3)):
+        client.call.return_value = dict(report, **identity)
+        bench.check_target(client, target)
+    for wrong in (dict(pid=3, project='agent'), dict(pid=3, target_pid=7)):
+        client.call.return_value = dict(report, **wrong)
+        with pytest.raises(RuntimeError, match='target changed'):
+            bench.check_target(client, target)
+
+
 def test_feedback_timeout_stops_without_another_input(bench, monkeypatch, tmp_path):
     target = dict(width=1280, height=720, fps=30, inputs=0)
     client = MagicMock()

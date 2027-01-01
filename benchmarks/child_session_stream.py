@@ -53,7 +53,8 @@ def released(spec):
 def check_target(client, target):
     info = client.call('window_info')
     require(info['foreground'] and info['session'] == win_api.process_session_id(target['pid'])
-            and all(info[k] == target[k] for k in ('pid', 'hwnd', 'width', 'height')),
+            and lab.target_pid(info) == target['pid']
+            and all(info[k] == target[k] for k in ('hwnd', 'width', 'height')),
             'test target changed or lost focus')
 
 

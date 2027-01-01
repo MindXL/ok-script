@@ -22,6 +22,14 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def target_pid(info):
+    # Older wheel pairs report only the window PID. A modern agent's own
+    # process ID must never substitute for a missing target.
+    if 'target_pid' in info or 'project' in info or 'instance' in info:
+        return info.get('target_pid')
+    return info.get('pid')
+
+
 def wait_for(check, message, timeout=20):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
