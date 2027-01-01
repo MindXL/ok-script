@@ -47,9 +47,16 @@ class Peer:
             reply = dict(identity, exists=True, hwnd=4, width=17, height=11)
         else:
             state.effects.append(cmd)
+            state.after_effect()
+            if state.lose_reply:
+                return
             reply = dict(ok=True)
         self.reader.seek(0)
         self.reader.truncate()
+        if cmd == 'click' and state.receipt is not None:
+            self.reader.write(state.receipt)
+            self.reader.seek(0)
+            return
         self.reader.write(json.dumps(reply).encode() + b'\n')
         self.reader.seek(0)
 
@@ -59,7 +66,8 @@ def wire(monkeypatch):
     import ok.child_session as package
 
     state = SimpleNamespace(info=dict(pid=5, port=123, token='auth', session=2, instance='first'),
-                            writes=[], received=[], effects=[], window=Mock())
+                            writes=[], received=[], effects=[], after_effect=Mock(), window=Mock(),
+                            lose_reply=False, receipt=None)
     state.host = Mock(settings=lambda: {'elevate': True})
     monkeypatch.setattr(package, 'host', state.host, raising=False)
     monkeypatch.setattr(package, 'win_api', Mock(child_session_id=lambda: 2), raising=False)
@@ -191,6 +199,20 @@ def test_same_port_and_pid_cannot_transfer_a_pending_click(wire, monkeypatch):
     assert wire.effects == ['click']
 
 
+@pytest.mark.parametrize('lost', [False, True])
+def test_revocation_after_effect_preserves_receipt_or_unknown(wire, lost):
+    agent = wire.agent
+    wire.lose_reply = lost
+    pause = Pause()
+    wire.after_effect.side_effect = pause
+    action = Mock(side_effect=lambda: agent.call('move_relative', dx=1, dy=-2))
+    error = pause.race(action, agent.invalidate_connection)
+    action.assert_called_once_with()
+    assert wire.received == ['hello', 'move_relative']
+    assert wire.effects == ['move_relative']
+    assert isinstance(error, protocol.InputOutcomeUnknown) if lost else error is None
+
+
 @pytest.mark.parametrize('down,up', [('key_down', 'key_up'), ('mouse_down', 'mouse_up')])
 def test_explicit_release_after_disconnect_reauthenticates(wire, down, up):
     wire.agent.call(down, key='a')
@@ -198,6 +220,15 @@ def test_explicit_release_after_disconnect_reauthenticates(wire, down, up):
     wire.agent.call(up, key='a')
     assert wire.received == ['hello', down, 'hello', up]
     assert wire.effects == [down, up]
+
+
+def test_encoding_failure_is_not_an_unknown_input(wire):
+    with pytest.raises(protocol.AgentError) as error:
+        wire.agent.call('input_text', text='\ud800')
+    assert not isinstance(error.value, protocol.InputOutcomeUnknown)
+    assert wire.received == ['hello']
+    assert wire.agent.call('input_text', text='ok')['ok']
+    assert wire.effects == ['input_text']
 
 
 def test_stale_expected_connection_does_not_close_the_new_one(wire):
@@ -212,6 +243,26 @@ def test_stale_expected_connection_does_not_close_the_new_one(wire):
     assert current is not None and agent.connection_id is current
     assert agent.call('click', expected_connection=current)['ok']
     assert wire.effects == ['click']
+
+
+@pytest.mark.parametrize('receipt', [
+    b'{"ok":true}', b'{"ok":true,"ok":true}\n', b'{"ok":true,"unknown":true}\n',
+    b'{"ok":true,"error":"failed"}\n', b'{"ok":true,"len":1}\nx', b'{"ok":1}\n', b'{}\n',
+])
+def test_ambiguous_input_receipt_is_never_replayed(wire, receipt):
+    wire.receipt = receipt
+    with pytest.raises(protocol.InputOutcomeUnknown):
+        wire.agent.call('click')
+    assert wire.effects == ['click']
+    assert wire.agent.connection_id is None
+
+
+def test_explicit_rejection_is_not_an_unknown_outcome(wire):
+    wire.receipt = b'{"error":"not in front"}\n'
+    with pytest.raises(protocol.AgentError, match='not in front') as error:
+        wire.agent.call('click')
+    assert not isinstance(error.value, protocol.InputOutcomeUnknown)
+    assert wire.received == ['hello', 'click']
 
 
 def test_disconnect_during_window_query_discards_the_reply(wire):

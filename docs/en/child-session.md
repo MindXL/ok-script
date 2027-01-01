@@ -89,6 +89,10 @@ Disconnecting cancels pending input and launch requests. A command already
 cleared for sending can still take effect. A queued key or mouse release can
 reconnect to the same agent instance to release a held button.
 
+When calling `AgentClient.call()` directly, catch `InputOutcomeUnknown` before
+`AgentError` to distinguish a missing or ambiguous input receipt from an
+explicit refusal. Check the application state before deciding what to do next.
+
 These Windows settings do not apply to the [macOS helper](../macos.md).
 
 ## Limitations

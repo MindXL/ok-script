@@ -497,3 +497,12 @@ def test_failed_press_keeps_agent_busy_until_release(pair):
     pair.agent.handle('mouse_up', {})
     driver.mouse.release.assert_called_once_with('left')
     pair.retire()
+
+
+def test_driver_error_reports_unknown_without_replay(pair, monkeypatch):
+    monkeypatch.setattr(host, 'settings', lambda: {'elevate': False})
+    pair.agent.input.click.side_effect = OSError('driver failed')
+    with pytest.raises(protocol.InputOutcomeUnknown):
+        pair.client.call('click')
+    pair.agent.input.click.assert_called_once()
+    assert pair.client.connection_id is None

@@ -24,10 +24,16 @@ MAX_FRAME_BYTES = 8192 * 8192 * 3
 HOST = '127.0.0.1'
 
 RELEASE_COMMANDS = frozenset({'key_up', 'mouse_up'})
+INPUT_COMMANDS = RELEASE_COMMANDS | {'click', 'mouse_down', 'move', 'move_relative', 'scroll',
+                                    'swipe', 'key_down', 'send_key', 'input_text'}
 
 
 class AgentError(Exception):
     """The agent replied with an error, or could not be reached."""
+
+
+class InputOutcomeUnknown(AgentError):
+    """Input may already have taken effect. Never retry it automatically."""
 
 
 def agent_identity_issue(reply, session, project, pid=None):

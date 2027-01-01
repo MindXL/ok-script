@@ -9,7 +9,7 @@ from typing import BinaryIO
 import numpy as np
 
 from ok.child_session import protocol
-from ok.child_session.protocol import AgentError
+from ok.child_session.protocol import AgentError, InputOutcomeUnknown
 from ok.util.logger import Logger
 
 logger = Logger.get_logger(__name__)
@@ -240,6 +240,7 @@ class AgentClient:
             pinned = self.windows_session and cmd not in _RETRYABLE and release_owner is None
             if pinned:
                 self._check_generation(generation)
+            is_input = self.windows_session and (cmd in protocol.INPUT_COMMANDS or cmd == 'front')
             if release_owner is not None and self._agent is not None and self._agent != release_owner:
                 raise AgentNotReady('child-session agent changed before release')
             for attempt in range(1, attempts + 1):
@@ -251,6 +252,8 @@ class AgentClient:
                         raise AgentNotReady('child-session agent changed before release')
                     if expected_connection is not None and self.connection_id is not expected_connection:
                         raise AgentNotReady('child-session connection changed before command dispatch')
+                    if is_input:
+                        return self._input_once(cmd, kwargs)
                     reply, payload = self._exchange(cmd, **kwargs)
                     break
                 except AgentError as e:
@@ -268,6 +271,29 @@ class AgentClient:
                 raise AgentError(reply['error'])
             self.last_error = None
             return reply, payload
+
+    def _input_once(self, cmd, params):
+        # From sendall onwards, even a failed write may have reached the agent.
+        # Input commands always have a single attempt.
+        try:
+            reply, payload = self._exchange(cmd, **params)
+            error = reply.get('error')
+            accepted = reply.get('ok') is True and 'error' not in reply
+            rejected = (reply.get('ok', False) is False and isinstance(error, str) and bool(error.strip()))
+            if cmd == 'front' and reply.get('ok') is False and 'error' not in reply:
+                rejected = True  # Legacy foreground query returns a boolean.
+            if payload or reply.get('unknown', False) is not False or not (accepted or rejected):
+                raise ValueError('unconfirmed input')
+        except (OSError, ValueError) as exc:
+            self.close()
+            self.last_error = f'child-session {cmd} outcome unknown, input was not retried'
+            logger.error(self.last_error)
+            raise InputOutcomeUnknown(self.last_error) from exc
+        if error:
+            self.last_error = error
+            raise AgentError(error)
+        self.last_error = None
+        return reply, payload
 
     def call(self, cmd: str, **kwargs) -> dict:
         return self.request(cmd, **kwargs)[0]
