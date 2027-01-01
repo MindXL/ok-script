@@ -10,13 +10,13 @@ import threading
 import time
 
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QRect, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QRect, QSignalBlocker, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
 
-from ok.child_session import AGENT_TIMEOUT_SECONDS
+from ok.child_session import AGENT_TIMEOUT_SECONDS, protocol
 from ok.util.os_support import IS_WINDOWS, WINDOWS, require_os
 if IS_WINDOWS:
-    from ok.child_session import credentials, host, launcher, win_api
+    from ok.child_session import credentials, host, launcher, recovery, win_api
 from ok.core.events import communicate
 from ok.ui.qt.child_session.rdp_view import RdpView
 from ok.ui.qt.kit.buttons import Button
@@ -43,6 +43,10 @@ STATE_NOT_STARTED = 'Not started'
 
 def _tr(text: str) -> str:
     return QCoreApplication.translate("ChildSessionTab", text)
+
+
+def _busy_message():
+    return _tr('The agent is busy. Stop tasks, release held input and close other clients before retrying.')
 
 
 def _mute_in_background() -> bool:
@@ -193,7 +197,7 @@ class ChildSessionTab(QWidget):
             _tr('Start with ok-script'),
             _tr('When the ChildSession capture is selected, start the child session with ok-script.'),
             self.auto_start_switch))
-        self.elevate_switch = Switch(bool(self.settings.get('elevate', True)), self)
+        self.elevate_switch = Switch(self.settings.get('elevate', True) is not False, self)
         self.elevate_switch.toggled.connect(lambda on: self._set_setting('elevate', on))
         self.settings_group.add_row(SettingRow(
             _tr('Run the agent as admin'),
@@ -235,8 +239,31 @@ class ChildSessionTab(QWidget):
     # --- settings -------------------------------------------------------------
 
     def _set_setting(self, key, value):
+        if key == 'elevate' and self.view.is_connected and self.device_manager.executor is not None:
+            try:
+                recovery.require_idle(self.device_manager.executor)
+            except recovery.AgentBusy:
+                with QSignalBlocker(self.elevate_switch):
+                    self.elevate_switch.setChecked(self.settings.get(key, True) is not False)
+                show_toast(self, _busy_message(), tone='warning')
+                return
         self.settings[key] = value
-        host.sync_agent_config(self.windows_config)
+        if key == 'elevate':
+            self._invalidate_agent()
+        if not self._sync_agent_config():
+            return
+        if key == 'elevate' and self.view.is_connected and not self._stopping:
+            self._start_agent_launcher()
+            self.refresh()
+
+    def _sync_agent_config(self):
+        try:
+            host.sync_agent_config(self.windows_config)
+            return True
+        except OSError as exc:
+            logger.error('could not write the child session agent config', exc)
+            self._on_agent_launch_failed(self._launch_generation, str(exc))
+            return False
 
     def _save_close_apps(self):
         names = [name.strip() for name in self.close_apps_edit.text().split(',') if name.strip()]
@@ -304,6 +331,8 @@ class ChildSessionTab(QWidget):
             QTimer.singleShot(0, self, self._maybe_auto_start)
 
     def refresh(self):
+        if self._disposed:
+            return
         self._maybe_auto_start()
         if self._refreshing:
             return
@@ -320,20 +349,38 @@ class ChildSessionTab(QWidget):
             status['state'] = win_api.session_state(session) if session is not None else None
             saved = credentials.load()
             status['saved_user'] = saved[0] if saved else None
-            status['agent'] = self.device_manager.child_session_client().try_call('window_info')
+            if session is not None and self._agent_launch_is_current(generation):
+                status['agent'] = self.device_manager.child_session_client().probe(window=True)
+                if win_api.child_session_id() != session:
+                    status['agent'] = None
         except Exception as e:
             logger.error('child session status failed', e)
         finally:
-            self.status_ready.emit(status)
+            if not self._disposed:
+                self.status_ready.emit(status)
+
+    def _invalidate_agent(self):
+        self._launch_generation += 1
+        self._refreshing = False
+        self._agent_ready = self._agent_responded = False
+        self._apply_view_only()
 
     def _apply_status(self, status):
-        self._refreshing = False
         if not self._agent_launch_is_current(status.get('generation', self._launch_generation)):
             return
-        self._status = status
+        self._refreshing = False
         info = status.get('agent')
         session = status.get('session')
-        self._agent_ready = bool(info) and (info.get('elevated') or not self.settings.get('elevate', True))
+        if not isinstance(info, dict) or protocol.agent_identity_issue(info, session, self.project):
+            info = None
+        elif '_connection' in info and info['_connection'] is not self.device_manager.child_session_client().connection_id:
+            info = None
+        issue = protocol.agent_issue(info, session, self.project, self.settings.get('elevate', True), window=True)
+        self._status = dict(status, agent=info)
+        self._agent_ready = bool(self.view.is_connected and not self._stopping and issue is None)
+        if self._agent_responded and not self._agent_ready:
+            # A worker from the last successful launch may still be returning.
+            self._invalidate_agent()
         self._apply_view_only()
 
         running = self.view.is_connected or self._starting
@@ -343,11 +390,11 @@ class ChildSessionTab(QWidget):
         if self._starting and not self.view.is_connected:
             self.state_pill.setText(_tr('Starting'))
             self.state_pill.set_tone('accent')
-        elif self.view.is_connected and info:
+        elif self._agent_ready:
             self._on_agent_response()
             self.state_pill.setText(_tr('Running'))
             self.state_pill.set_tone('success')
-        elif self.view.is_connected and self._agent_launch_error is None:
+        elif self.view.is_connected and not self._stopping and self._agent_launch_error is None:
             self.state_pill.setText(_tr('Starting'))
             self.state_pill.set_tone('accent')
         else:
@@ -357,13 +404,13 @@ class ChildSessionTab(QWidget):
         parts = []
         if session is not None:
             parts.append(_tr('Session {id}').format(id=session))
-        if info:
+        if info and type(info.get('elevated')) is bool:
             parts.append(_tr('agent: {admin}').format(
                 admin=_tr('admin') if info.get('elevated') else _tr('not admin')))
             if info.get('exists'):
                 parts.append(_tr('game: {title} {width}x{height}').format(
                     title=(info.get('title') or '').strip(), width=info.get('width'), height=info.get('height')))
-            else:
+            elif 'exists' in info:
                 parts.append(_tr('game: not started'))
         elif session is not None and self._agent_launch_error is None:
             parts.append(_tr('agent: starting...'))
@@ -441,24 +488,30 @@ class ChildSessionTab(QWidget):
             tone='danger', duration=0)
 
     def _on_agent_response(self):
-        self.agent_timeout.stop()
+        if not self._agent_ready or not self.view.is_connected or self._disposed or self._stopping:
+            return
         self._agent_responded = True
+        self.agent_timeout.stop()
         self._remove_pending_autostart()
         if self._agent_launch_error is not None:
             self._clear_error_toast()
             self._agent_launch_error = None
 
     def _on_agent_timeout(self):
+        if self._disposed or self._agent_responded or self._stopping:
+            return
+        self._invalidate_agent()
+        self._launcher_generation = self._launch_generation
         self._release_startup_guard()
         if self._starting and not self.view.is_connected:
             self._starting = False
             self._stopping = True
             self.view.disconnect_session()
         if self._agent_launch_error is None:
-            self._on_agent_launch_failed(self._launch_generation, 'timed out waiting for the agent')
+            self._on_agent_launch_failed(self._launch_generation, _tr('Timed out waiting for a ready agent.'))
 
     def _prepare_autostart(self):
-        # The shortcut is only needed from sign-in until the agent responds.
+        # Keep the fallback installed until a suitable agent responds.
         try:
             host.install_autostart(self.project)
             self._autostart_pending = True
@@ -486,12 +539,12 @@ class ChildSessionTab(QWidget):
 
     def _start_agent_launcher(self):
         generation = self._launch_generation
-        if self._disposed or self._launcher_generation == generation or self._agent_responded:
+        if self._disposed or self._stopping or self._launcher_generation == generation or self._agent_responded:
             return
         # Connected and LoginComplete can arrive on either side of worker completion.
         self._launcher_generation = generation
         self.agent_timeout.start(AGENT_TIMEOUT_MS)
-        elevate = bool(self.settings.get('elevate', True))
+        elevate = self.settings.get('elevate', True) is not False
         threading.Thread(
             target=self._launch_agent_worker,
             args=(generation, elevate),
@@ -525,25 +578,64 @@ class ChildSessionTab(QWidget):
                     logger.warning('timed out waiting for child session id before launching agent')
                     self._report_agent_launch_failure(generation, 'timed out waiting for the child session')
                 return
-            if self.device_manager.child_session_client().try_call('ping') is not None:
-                logger.info(f'child session {session_id} agent already running')
-                return
-            if not self._agent_launch_is_current(generation) or self._agent_responded:
-                return
-            ok, msg = launcher.launch_agent_in_session(session_id, self.project, elevate=elevate)
-            if ok:
-                logger.info(f'child session agent launch: {msg}')
-            else:
-                logger.warning(f'child session agent launch failed: {msg}')
-                self._report_agent_launch_failure(generation, msg)
+            with protocol.launch_lock(self.project, session_id):
+                if self._agent_launch_is_current(generation) and not self._agent_responded:
+                    self._launch_or_reuse(generation, elevate, session_id)
+        except recovery.AgentBusy as exc:
+            logger.warning(f'child session recovery blocked: {exc}')
+            self._report_agent_launch_failure(generation, _busy_message())
         except Exception as e:
             logger.error('child session agent launch worker failed', e)
             self._report_agent_launch_failure(generation, str(e))
+
+    def _launch_or_reuse(self, generation, elevate, session_id):
+        logger.info(f'host agent check project={protocol.project_key(self.project)} session={session_id} '
+                    f'generation={generation} admin_required={elevate}')
+        client = self.device_manager.child_session_client()
+        info = client.probe()
+        if not self._agent_launch_is_current(generation) or self._agent_responded:
+            return
+        if win_api.child_session_id() != session_id:
+            self._report_agent_launch_failure(generation, 'Windows child session changed')
+            return
+        if elevate and isinstance(info, dict) and info.get('retire_idle') is True and info.get('elevated') is False:
+            logger.info(f'requesting idle agent retirement pid={info.get("pid")} session={session_id}')
+            recovery.retire_idle(client, self.device_manager.executor, self.project, session_id, info,
+                                 lambda: self._agent_launch_is_current(generation) and not self._agent_responded)
+            logger.info(f'idle agent exited in session {session_id}, requesting admin launch')
+            info = client.probe()
+            if win_api.child_session_id() != session_id:
+                self._report_agent_launch_failure(generation, 'Windows child session changed during recovery')
+                return
+        if info is not None:
+            issue = protocol.agent_issue(info, session_id, self.project, elevate)
+            if issue:
+                reason = info.get('error') if isinstance(info, dict) else None
+                if elevate and isinstance(info, dict) and info.get('elevated') is False:
+                    reason = _tr('Administrator rights are required. Close the old agent when idle and retry.')
+                self._report_agent_launch_failure(generation, reason or issue)
+            elif '_connection' in info and info['_connection'] is not client.connection_id:
+                self._report_agent_launch_failure(generation, 'child-session agent instance changed')
+            else:
+                logger.info(f'child session {session_id} agent already running')
+            return
+        if not self._agent_launch_is_current(generation) or self._agent_responded:
+            return
+        ok, msg = launcher.launch_agent_in_session(session_id, self.project, elevate=elevate)
+        if ok:
+            logger.info(f'child session agent launch: {msg}')
+            if elevate:
+                protocol.wait_for_publication(
+                    self.project, session_id, lambda: not self._agent_launch_is_current(generation) or self._agent_responded)
+        else:
+            logger.warning(f'child session agent launch failed: {msg}')
+            self._report_agent_launch_failure(generation, msg)
 
     def _on_agent_launch_failed(self, generation: int, message: str):
         if not self._agent_launch_is_current(generation) or self._agent_responded or self._agent_launch_error is not None:
             return
         self._agent_launch_error = message
+        logger.warning(f'child session agent not ready generation={generation}: {message}')
         self.agent_launch_failed.emit(message)
         self.refresh()
         self._clear_error_toast()
@@ -570,8 +662,8 @@ class ChildSessionTab(QWidget):
             return
         self._clear_error_toast()
         self._agent_launch_error = None
-        self._agent_responded = False
-        host.sync_agent_config(self.windows_config)
+        if not self._sync_agent_config():
+            return
         self._cancel_reconnect()
         saved = credentials.load_for_connect()
         if saved is not None and not saved[1] and win_api.blank_password_remote_logon_blocked():
@@ -593,7 +685,7 @@ class ChildSessionTab(QWidget):
         self._tried_passwordless = saved is None
         self._logged_in = False
         self._starting = True
-        self._launch_generation += 1
+        self._invalidate_agent()
         self._release_startup_guard()
         self._startup_guard = host.StartupAppsLogonGuard()
         self.device_manager.mark_child_session_started()
@@ -605,7 +697,7 @@ class ChildSessionTab(QWidget):
             self.view.connect_session(*self.resolution, user_name, password)
         except Exception as e:
             self._starting = False
-            self._launch_generation += 1
+            self._invalidate_agent()
             self._stopping = True
             self._release_startup_guard()
             logger.error('child session start failed', e)
@@ -623,7 +715,7 @@ class ChildSessionTab(QWidget):
         self._starting = False
         self._stopping = True
         self._cancel_reconnect()
-        self._launch_generation += 1
+        self._invalidate_agent()
         self._release_startup_guard()
         self.view.disconnect_session()
         if not host.sign_out_child_session(self.device_manager.child_session_client()) \
@@ -650,8 +742,7 @@ class ChildSessionTab(QWidget):
             return
         # Ignore late status and failure signals from the previous attempt. The
         # launcher checks for a live agent again before creating a new process.
-        self._launch_generation += 1
-        self._agent_responded = False
+        self._invalidate_agent()
         self._agent_launch_error = None
         self._clear_error_toast()
         self._start_agent_launcher()
@@ -680,8 +771,7 @@ class ChildSessionTab(QWidget):
 
     def _on_disconnected(self, reason):
         was_logged_in = self._logged_in and not self._stopping
-        self._launch_generation += 1
-        self._agent_responded = False
+        self._invalidate_agent()
         self._agent_launch_error = None
         self._release_startup_guard()
         if self._starting and not self._logged_in:
@@ -754,9 +844,11 @@ class ChildSessionTab(QWidget):
         self.reconnect_timer.start(RECONNECT_POLL_MS)
 
     def dispose(self):
+        if self._disposed:
+            return
         self._disposed = True
         self._cancel_reconnect()
-        self._launch_generation += 1
+        self._invalidate_agent()
         self._release_startup_guard()
         self.timer.stop()
         self.audio_timer.stop()

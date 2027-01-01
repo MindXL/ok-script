@@ -23,6 +23,7 @@ class MacOSAgentClient(AgentClient):
     # A disconnected command may already have posted an event. Never replay it.
     attempts = 1
     strict_input = True
+    windows_session = False
 
     def __init__(self, config, target):
         path = config.get("socket_path")
@@ -38,26 +39,32 @@ class MacOSAgentClient(AgentClient):
         self.target = asdict(hints)
         self.capabilities = frozenset()
 
-    def _connect(self):
+    def _connect(self, timeout=CALL_TIMEOUT):
         if self._sock is not None:
             return
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(CALL_TIMEOUT)
         self._sock = sock
         try:
+            sock.settimeout(timeout)
             sock.connect(self.path)
             if _peer_uid(sock) != self.uid or self.uid == os.getuid():
                 raise AgentError("unexpected child agent owner")
             self._reader = sock.makefile("rb")
             protocol.send_message(sock, dict(self.target, cmd="hello", version=protocol.PROTOCOL_VERSION))
-            reply, _ = protocol.read_message(self._reader)
+            reply, _ = protocol.read_message(self._reader, allow_payload=False)
             if not reply.get("ok") or reply.get("platform") != "darwin":
                 raise AgentError(reply.get("error") or "invalid child agent handshake")
             self._hello = reply
             self.capabilities = frozenset(reply.get("capabilities", ()))
+            self.connection_id = object()
         except Exception:
             self.close()
             raise
+
+    def close(self):
+        with self._lock:
+            super().close()
+            self.capabilities = frozenset()
 
     def start_stream(self, first_frame_timeout=3.0, *, on_invalidated=None, cancelled=None):
         # The inherited stream client would open a separate Windows TCP connection.

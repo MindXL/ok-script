@@ -16,17 +16,20 @@ from test_child_session_relative_mouse import INVALID_MOVES, VALID_MOVES
 COMMAND = 'move_relative_native'
 PARAMS = dict(dx=7, dy=-11, no_coalesce=False)
 OK = dict(ok=True)
-OLD = dict(OK, session=2)
+OLD = dict(OK, session=2, elevated=True)
 STREAM = dict(OLD, capabilities=['frame_stream_v1', 'frame_stream_input_v1'])
 NATIVE = dict(OLD, capabilities=['relative_mouse_v1'])
 BOTH = dict(OLD, capabilities=STREAM['capabilities'] + NATIVE['capabilities'])
-WINDOW = dict(exists=True, foreground=True, session=2, pid=3, hwnd=4, width=17, height=11)
+WINDOW = dict(exists=True, foreground=True, session=2, elevated=True, pid=3, hwnd=4, width=17, height=11)
 PACKET = FramePacket(StreamSpec(2, 3, 4, 17, 11), 2, 100, 110, 120, None)
 DECISION = protocol.decision_request(PACKET, 200)
 
 
 @pytest.fixture
 def host(monkeypatch):
+    import ok.child_session as package
+    monkeypatch.setattr(package, 'host', Mock(settings=lambda: {'elevate': True}), raising=False)
+    monkeypatch.setattr(package, 'win_api', Mock(child_session_id=lambda: 2), raising=False)
     sockets = []
 
     def queue(*replies):
@@ -39,8 +42,8 @@ def host(monkeypatch):
     monkeypatch.setattr(client.socket, 'create_connection', lambda *args, **kwargs: sockets.pop(0))
     monkeypatch.setattr(client, 'time', SimpleNamespace(perf_counter_ns=lambda: 150))
     agent = client.AgentClient('project')
-    agent.agent_info = Mock(return_value=dict(pid=5, port=123, token='auth'))
-    control = SimpleNamespace(_agent=(5, 123, 'auth'), _hello=BOTH)
+    agent.agent_info = Mock(return_value=dict(pid=5, port=123, session=2, token='auth'))
+    control = SimpleNamespace(_agent=client._AgentIdentity(5, 123, 'auth', 2, True, None), _hello=BOTH)
     stream = SimpleNamespace(spec=PACKET.spec, _control=control, _input_socket=None)
     check = Mock()
 
@@ -60,7 +63,7 @@ def test_both_routes_preserve_exact_parameters(host, dx, dy, no_coalesce):
     assert host.ordinary.move_relative_native(**params) is None
     assert host.bound.move_relative_native(**params) is None
     assert sock.requests == [
-        dict(cmd='hello', version=1, token='auth'),
+        dict(cmd='hello', version=1, token='auth', require_admin=True),
         dict(cmd=COMMAND, **params), dict(cmd='window_info'),
         dict(cmd='stream_input', decision=DECISION, action=COMMAND, params=params),
     ]
@@ -100,9 +103,17 @@ def test_default_is_keyword_only_and_always_on_wire(host):
 @pytest.mark.parametrize('hello', [OLD, STREAM, dict(NATIVE, ok=False), dict(OLD, capabilities='relative_mouse_v1'),
                                    dict(OLD, capabilities={'relative_mouse_v1': True})])
 def test_missing_or_malformed_hello_does_not_fall_back_or_disable_legacy_input(host, hello):
-    sock = host.queue(hello, dict(error='legacy error'))
-    with pytest.raises(protocol.AgentError, match='relative_mouse_v1'):
-        host.ordinary.move_relative_native(7, -11)
+    if not hello['ok']:
+        rejected = host.queue(hello)
+        with pytest.raises(client.AgentNotReady, match='invalid'):
+            host.ordinary.move_relative_native(7, -11)
+        assert [req['cmd'] for req in rejected.requests] == ['hello']
+        rejected.close.assert_called_once_with()
+        sock = host.queue(OLD, dict(error='legacy error'))
+    else:
+        sock = host.queue(hello, dict(error='legacy error'))
+        with pytest.raises(protocol.AgentError, match='relative_mouse_v1'):
+            host.ordinary.move_relative_native(7, -11)
     host.ordinary.move_relative(1.5, -2.5)
     assert sock.requests[1:] == [dict(cmd='move_relative', dx=1, dy=-2)]
 
@@ -138,7 +149,7 @@ def test_reconnect_replaces_capabilities_and_ping_cannot_override_hello(host):
 
 def test_reentrant_reconnect_invalidates_preflight(host):
     first = host.queue(BOTH, WINDOW)
-    second = host.queue(OLD, OK)
+    second = host.queue(OLD, OLD)
 
     def reconnect():
         host.agent.close()

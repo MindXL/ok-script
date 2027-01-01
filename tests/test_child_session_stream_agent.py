@@ -21,16 +21,20 @@ IMAGE = np.full((11, 17, 3), 71, np.uint8)
 
 @pytest.fixture
 def server(monkeypatch, tmp_path):
-    from ok.child_session import agent_input
+    from ok.child_session import agent_input, host, win_api
     from ok.child_session.agent_server import Agent
     from ok.device.capture_methods import windows_graphics
 
     monkeypatch.setattr(agent_input, 'Input', Mock())
+    monkeypatch.setattr(host, 'settings', lambda: {'elevate': True})
+    monkeypatch.setattr(win_api, 'child_session_id', lambda: 2)
+    monkeypatch.setattr(win_api, 'current_session_id', lambda: 2)
     agent = Agent(str(tmp_path), Mock())
-    agent.session = 2
+    agent.elevated = True
     agent.window = Mock(hwnd=4)
     agent.validate_target = Mock()
-    agent.window_info = lambda: dict(exists=True, foreground=True, session=2, pid=3, hwnd=4, width=17, height=11)
+    agent.window_info = lambda: dict(agent._identity(), exists=True, foreground=True, target_pid=3,
+                                     hwnd=4, width=17, height=11)
     agent.probe = Mock()
     agent.waiting = threading.Event()
 
@@ -56,7 +60,8 @@ def server(monkeypatch, tmp_path):
         return local
 
     monkeypatch.setattr(socket, 'create_connection', connect)
-    monkeypatch.setattr(AgentClient, 'agent_info', lambda self: dict(port=1, pid=2, token=agent.token))
+    state = dict(agent._identity(), port=1, token=agent.token)
+    monkeypatch.setattr(AgentClient, 'agent_info', lambda self: state.copy())
     clients = [AgentClient(str(tmp_path)) for _ in range(3)]
     yield agent, *clients
     for client in clients:

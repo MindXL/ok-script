@@ -9,8 +9,8 @@ from ok.child_session import client, protocol
 from ok.child_session.stream import FramePacket, FrameStream, StreamError, StreamSpec, StreamStopped
 from ok.util.handler import ExitEvent
 
-HELLO = dict(session=2, ok=True, capabilities=['frame_stream_v1'])
-WINDOW = dict(session=2, exists=True, foreground=True, pid=42, hwnd=17, width=3, height=1)
+HELLO = dict(session=2, elevated=True, ok=True, capabilities=['frame_stream_v1'])
+WINDOW = dict(session=2, elevated=True, exists=True, foreground=True, pid=42, hwnd=17, width=3, height=1)
 STARTED = dict(ok=True, state='starting')
 RUNNING = dict(ok=True, state='running', seq=4, error_type=None, empty_frames=1)
 STOPPED = dict(ok=True, state='stopped')
@@ -50,6 +50,9 @@ def test_decision_contract_binds_stream_sequence_and_absolute_age():
 @pytest.fixture
 def peer(monkeypatch):
     """Queue wire replies and inspect the actual requests after client close."""
+    import ok.child_session as package
+    monkeypatch.setattr(package, 'host', Mock(settings=lambda: {'elevate': True}), raising=False)
+    monkeypatch.setattr(package, 'win_api', Mock(child_session_id=lambda: 2), raising=False)
     connections = []
 
     def queue(*replies, eof=False):
@@ -69,7 +72,7 @@ def peer(monkeypatch):
 
     connect = Mock(side_effect=(pair[0] for pair in connections))
     monkeypatch.setattr(socket, 'create_connection', connect)
-    monkeypatch.setattr(client.AgentClient, 'agent_info', lambda self: dict(port=123, pid=5, token='auth'))
+    monkeypatch.setattr(client.AgentClient, 'agent_info', lambda self: dict(port=123, pid=5, session=2, token='auth'))
     frames = Mock(spec=FrameStream)
     monkeypatch.setattr(FrameStream, 'create', Mock(return_value=frames))
     yield queue, frames, connect
@@ -80,8 +83,8 @@ def peer(monkeypatch):
 
 def test_old_agent_still_supports_native_frame(peer):
     queue, _, connect = peer
-    control = queue(dict(session=2, ok=True))
-    native = queue(dict(session=2, ok=True), (dict(w=1, h=1), bytes([2, 3, 4])))
+    control = queue(dict(session=2, elevated=True, ok=True))
+    native = queue(dict(session=2, elevated=True, ok=True), (dict(w=1, h=1), bytes([2, 3, 4])))
     agent = client.AgentClient('project')
     with pytest.raises(protocol.AgentError, match='does not support'):
         agent.start_stream()
@@ -145,7 +148,7 @@ def test_validate_target_before_creating_mapping(peer, invalid):
 def test_dedicated_authenticated_connection_and_idempotent_close(peer):
     queue, frames, _ = peer
     requests = queue(HELLO, WINDOW, STARTED, RUNNING, STOPPED)
-    native = queue(HELLO, dict(ok=True))
+    native = queue(HELLO, dict(ok=True, session=2, elevated=True))
     agent = client.AgentClient('project')
     with agent.start_stream(first_frame_timeout=1) as stream:
         frames.wait_next.assert_called_once_with(None, None, timeout=1)
@@ -157,7 +160,7 @@ def test_dedicated_authenticated_connection_and_idempotent_close(peer):
     agent.close()
     assert [r['cmd'] for r in native()] == ['hello', 'ping']
     assert requests() == [
-        dict(cmd='hello', token='auth', version=1), dict(cmd='window_info'),
+        dict(cmd='hello', token='auth', version=1, require_admin=True), dict(cmd='window_info'),
         dict(cmd='stream_start', **protocol.stream_request(stream.spec)),
         dict(cmd='stream_status', generation=stream.spec.generation.hex()),
         dict(cmd='stream_stop', generation=stream.spec.generation.hex()),
@@ -184,12 +187,12 @@ def test_agent_replacement_with_same_pid_and_port_is_not_the_same_instance(peer,
     queue, _, _ = peer
     hello = dict(HELLO, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY])
     queue(hello, WINDOW, STARTED, STOPPED)
-    original = queue(hello, dict(ok=True))
+    original = queue(hello, dict(ok=True, session=2, elevated=True))
     replacement = queue(hello)
     agent = client.AgentClient('project')
     with agent.start_stream() as stream:
         agent.call('ping')
-        monkeypatch.setattr(agent, 'agent_info', lambda: dict(port=123, pid=5, token='replacement'))
+        monkeypatch.setattr(agent, 'agent_info', lambda: dict(port=123, pid=5, session=2, token='replacement'))
         packet = FramePacket(stream.spec, 2, 100, 110, 120, Mock())
         with pytest.raises(StreamStopped, match='agent changed'):
             agent.stream_input(stream, packet, 200, 'key_down', {'key': 'a'}, check_current=Mock())
@@ -203,7 +206,7 @@ def test_reopened_input_connection_cannot_resume_a_previous_decision(peer, monke
     hello = dict(HELLO, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY])
     queue(hello, WINDOW, STARTED, STOPPED)
     original = queue(hello, WINDOW, dict(ok=True))
-    replacement = queue(hello, dict(ok=True))
+    replacement = queue(hello, dict(ok=True, session=2, elevated=True))
     agent = client.AgentClient('project')
     monkeypatch.setattr(client.time, 'perf_counter_ns', lambda: 150)
     with agent.start_stream() as stream:

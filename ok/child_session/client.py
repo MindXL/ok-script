@@ -3,6 +3,7 @@
 import socket
 import threading
 import time
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -26,10 +27,33 @@ def _relative_mouse_params(params):
     return dict(dx=dx, dy=dy, no_coalesce=no_coalesce)
 
 
+@dataclass(frozen=True)
+class _AgentIdentity:
+    pid: int
+    port: int
+    token: str = field(repr=False)
+    session: int
+    require_admin: bool
+    instance: str | None
+
+
+class AgentNotReady(AgentError):
+    """An agent answered, but cannot be used for business commands."""
+
+    def __init__(self, reason, reply=None):
+        super().__init__(reason)
+        self.status = {'error': reason}
+        if isinstance(reply, dict):
+            for field in ('session', 'elevated', 'project', 'pid', 'version', 'instance'):
+                if field in reply:
+                    self.status[field] = reply[field]
+
+
 class AgentClient:
     """Thread-safe connection to the agent of one project. Reconnects on demand."""
 
     attempts = 2
+    windows_session = True
 
     def __init__(self, project_dir: str):
         self.project_dir = project_dir
@@ -38,6 +62,7 @@ class AgentClient:
         self._reader = None
         self._agent = None
         self._hello = None
+        self.connection_id = None
         self.last_error = None
 
     def agent_info(self):
@@ -46,6 +71,7 @@ class AgentClient:
 
     def close(self):
         with self._lock:
+            self.connection_id = None
             if self._reader is not None:
                 try:
                     self._reader.close()
@@ -61,36 +87,74 @@ class AgentClient:
             self._agent = None
             self._hello = None
 
-    def _connect(self, timeout=CALL_TIMEOUT):
+    def _identity(self):
+        from ok.child_session import host
         info = self.agent_info()
-        if not info or not info.get('port'):
+        if (not isinstance(info, dict) or type(info.get('port')) is not int or not 0 < info['port'] <= 65535
+                or type(info.get('pid')) is not int or info['pid'] <= 0 or type(info.get('session')) is not int
+                or not isinstance(info.get('token'), str) or not info['token']):
+            return None
+        return _AgentIdentity(info['pid'], info['port'], info['token'], info['session'],
+                              host.settings().get('elevate', True) is not False, info.get('instance'))
+
+    def _validate_status(self, reply, identity, *, window=False):
+        from ok.child_session import win_api
+        session = win_api.child_session_id()
+        if (session != identity.session or self._identity() != identity
+                or not isinstance(reply, dict) or reply.get('instance') != identity.instance):
+            raise AgentNotReady('child session, agent or elevation requirement changed')
+        issue = protocol.agent_issue(reply, session, self.project_dir, identity.require_admin,
+                                     pid=identity.pid, window=window)
+        if issue:
+            error = AgentNotReady(issue, reply)
+            if (identity.require_admin and reply.get('elevated') is False and reply.get('retire_idle') is True
+                    and isinstance(identity.instance, str) and identity.instance
+                    and reply.get('pid') == identity.pid and 'project' in reply
+                    and protocol.agent_issue(reply, session, self.project_dir, False, pid=identity.pid) is None):
+                error.status['retire_idle'] = True
+            raise error
+
+    def _connect(self, timeout=CALL_TIMEOUT):
+        from ok.child_session import win_api
+
+        identity = self._identity()
+        if identity is None:
+            self.close()
             raise AgentError('child-session agent is not running')
-        identity = (info.get('pid'), info.get('port'), info.get('token'))
         if self._sock is not None and self._agent == identity:
+            if win_api.child_session_id() != identity.session:
+                raise AgentNotReady('Windows child session changed')
             return
         self.close()
         try:
-            sock = socket.create_connection((protocol.HOST, int(info['port'])), timeout=CONNECT_TIMEOUT)
+            self._sock = socket.create_connection((protocol.HOST, identity.port), timeout=CONNECT_TIMEOUT)
         except OSError as e:
             raise AgentError(f'cannot reach the child-session agent: {e}') from e
-        self._sock = sock
         try:
-            sock.settimeout(timeout)
-            self._reader = sock.makefile('rb')
-            reply, _ = self._exchange('hello', token=info.get('token'), version=protocol.PROTOCOL_VERSION)
-            if reply.get('error'):
-                raise AgentError(reply['error'])
+            self._sock.settimeout(timeout)
+            self._reader = self._sock.makefile('rb')
+            reply, _ = self._exchange('hello', token=identity.token, require_admin=identity.require_admin,
+                                      version=protocol.PROTOCOL_VERSION)
+            self._validate_status(reply, identity)
         except BaseException:
             self.close()
             raise
         self._hello = reply
         self._agent = identity
-        logger.info(f'connected to child-session agent pid={info.get("pid")} session={reply.get("session")} '
+        self.connection_id = object()
+        logger.info(f'connected to child-session agent pid={identity.pid} session={identity.session} '
                     f'elevated={reply.get("elevated")}')
 
     def _exchange(self, cmd, **kwargs):
         protocol.send_message(self._sock, dict(kwargs, cmd=cmd))
-        return protocol.read_message(self._reader, allow_payload=cmd in ('frame', 'stream_recover_frame'))
+        reply, payload = protocol.read_message(self._reader, allow_payload=cmd in ('frame', 'stream_recover_frame'))
+        if self.windows_session and cmd == 'window_info' and self._agent is not None:
+            # Older streaming agents report the window PID but no agent PID.
+            capabilities = self._hello.get('capabilities')
+            if (self._agent.instance is None and 'project' not in reply and 'target_pid' not in reply
+                    and 'pid' in reply and isinstance(capabilities, list) and protocol.STREAM_CAPABILITY in capabilities):
+                reply['target_pid'] = reply.pop('pid')
+        return reply, payload
 
     def _require_input_support(self, action, *, bound):
         # Only the hello on this input socket authorizes actions, even if the
@@ -104,10 +168,13 @@ class AgentClient:
                 self._hello.get('ok') is not True or protocol.RELATIVE_MOUSE_CAPABILITY not in capabilities):
             raise AgentError(f'agent does not support {protocol.RELATIVE_MOUSE_CAPABILITY}')
 
-    def request(self, cmd: str, **kwargs):
+    def request(self, cmd: str, *, expected_connection=None, **kwargs):
         """Send one command; returns ``(reply, payload)``. Raises AgentError."""
+        # A failed write or missing reply does not tell us whether the agent acted.
+        attempts = self.attempts if cmd in ('ping', 'window_info', 'top_windows', 'frame') else 1
         with self._lock:
-            if cmd in protocol.INPUT_COMMANDS or cmd in ('front', 'stream_input'):
+            is_input = cmd in protocol.INPUT_COMMANDS or cmd in ('front', 'stream_input')
+            if is_input:
                 bound = cmd == 'stream_input'
                 action = kwargs.get('action') if bound else cmd
                 if action == protocol.RELATIVE_MOUSE_COMMAND:
@@ -115,21 +182,29 @@ class AgentClient:
                         kwargs['params'] = _relative_mouse_params(kwargs.get('params'))
                     else:
                         kwargs = _relative_mouse_params(kwargs)
+            for attempt in range(1, attempts + 1):
                 try:
                     self._connect()
-                except (OSError, ValueError) as exc:
-                    raise AgentError('child-session input handshake failed') from exc
-                if action == protocol.RELATIVE_MOUSE_COMMAND:
-                    self._require_input_support(action, bound=bound)
-                return self._input_once(cmd, **kwargs)
-            for attempt in range(1, self.attempts + 1):
-                try:
-                    self._connect()
+                    if expected_connection is not None and self.connection_id is not expected_connection:
+                        raise AgentNotReady('child-session connection changed before command dispatch')
+                    if is_input:
+                        if action == protocol.RELATIVE_MOUSE_COMMAND:
+                            self._require_input_support(action, bound=bound)
+                        return self._input_once(cmd, **kwargs)
                     reply, payload = self._exchange(cmd, **kwargs)
+                    if self.windows_session and cmd in ('ping', 'window_info'):
+                        if self._agent is None:
+                            raise AgentNotReady('missing authenticated agent identity')
+                        self._validate_status(reply, self._agent, window=cmd == 'window_info')
                     break
+                except AgentError as e:
+                    if isinstance(e, AgentNotReady):
+                        self.close()
+                    self.last_error = str(e)
+                    raise
                 except (OSError, ConnectionError, ValueError) as e:
                     self.close()
-                    if attempt == self.attempts or cmd.startswith('stream_'):
+                    if attempt == attempts:
                         self.last_error = str(e)
                         raise AgentError(f'child-session agent call {cmd} failed: {e}') from e
             if reply.get('error'):
@@ -140,7 +215,7 @@ class AgentClient:
 
     def _input_once(self, cmd, **kwargs):
         # From sendall onwards, even a failed write may have reached the agent.
-        # Input never enters the ordinary request retry loop.
+        # Input commands always have a single attempt.
         try:
             reply, payload = self._exchange(cmd, **kwargs)
             error = reply.get('error')
@@ -186,7 +261,7 @@ class AgentClient:
                     # ChildSessionWindow.info() can be cached for a second.
                     window, _ = self._exchange('window_info')
                     if (not window.get('exists') or not window.get('foreground')
-                            or window.get('session') != spec.session_id or window.get('pid') != spec.pid
+                            or window.get('session') != spec.session_id or window.get('target_pid') != spec.pid
                             or window.get('hwnd') != spec.hwnd or window.get('width') != spec.width
                             or window.get('height') != spec.height):
                         raise StreamStopped('stream target changed or lost focus')
@@ -212,6 +287,17 @@ class AgentClient:
         except AgentError:
             return None
 
+    def probe(self, *, window=False):
+        """Keep an unsuitable agent visible to the UI without authorizing commands."""
+        with self._lock:
+            try:
+                info = self.call('window_info' if window else 'ping')
+            except AgentNotReady as exc:
+                return exc.status
+            except AgentError:
+                return None
+            return dict(info, _connection=self.connection_id)
+
     def frame(self):
         reply, payload = self.request('frame')
         if not payload:
@@ -235,12 +321,16 @@ class AgentClient:
         return StreamClient(self.project_dir, first_frame_timeout, on_invalidated=on_invalidated, cancelled=cancelled)
 
     def wait_until_reachable(self, timeout: float, exit_event=None, cancelled=None) -> bool:
+        def stopped():
+            return (exit_event is not None and exit_event.is_set()) or (cancelled and cancelled())
+
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if (exit_event is not None and exit_event.is_set()) or (cancelled and cancelled()):
+            if stopped():
                 return False
+            # Each platform validates its own handshake and ping.
             if self.try_call('ping') is not None:
-                return True
+                return time.monotonic() < deadline and not stopped()
             time.sleep(1)
         return False
 
@@ -286,7 +376,7 @@ class StreamClient:
                 or window.get('session') != hello.get('session')):
             raise AgentError('stream requires a foreground game window in the agent session')
         try:
-            self.spec = StreamSpec(window.get('session'), window.get('pid'), window.get('hwnd'),
+            self.spec = StreamSpec(window.get('session'), window.get('target_pid'), window.get('hwnd'),
                                    window.get('width'), window.get('height'))
         except ValueError as e:
             raise AgentError('invalid stream target') from e
