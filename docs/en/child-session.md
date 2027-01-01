@@ -85,6 +85,10 @@ cancelled elevation or an existing instance. A missing reply to input or an
 application launch leaves its outcome unknown. Check the application before
 retrying. The client does not automatically repeat these commands.
 
+Disconnecting cancels pending input and launch requests. A command already
+cleared for sending can still take effect. A queued key or mouse release can
+reconnect to the same agent instance to release a held button.
+
 These Windows settings do not apply to the [macOS helper](../macos.md).
 
 ## Limitations

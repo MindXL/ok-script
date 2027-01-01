@@ -122,6 +122,20 @@ def test_idle_agent_stops_admitting_clients_and_releases_its_state(pair):
     assert pair.process.call_args.args == (5000,)
 
 
+def test_revocation_during_final_process_check_cancels_retirement(pair):
+    def invalidate(timeout):
+        if timeout == 0:
+            pair.client.invalidate_connection()
+        return pair.exited(timeout)
+
+    pair.process.side_effect = invalidate
+    with pytest.raises(AgentError):
+        pair.retire()
+    pair.join()
+    assert not pair.agent.exit_event.is_set()
+    assert protocol.read_json(pair.path) == pair.state
+
+
 @pytest.mark.parametrize('resource', ['client', 'background'])
 def test_retirement_does_not_queue_behind_other_work(pair, resource):
     started = threading.Event()

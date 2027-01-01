@@ -23,6 +23,8 @@ PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 8192 * 8192 * 3
 HOST = '127.0.0.1'
 
+RELEASE_COMMANDS = frozenset({'key_up', 'mouse_up'})
+
 
 class AgentError(Exception):
     """The agent replied with an error, or could not be reached."""
@@ -163,11 +165,15 @@ def class_patterns_from_json(patterns):
     return result or None
 
 
-def send_message(sock: socket.socket, message: dict, payload: bytes = None) -> None:
+def _encode_message(message: dict, payload: bytes | None = None) -> bytes:
     if payload:
         message = dict(message, len=len(payload))
     data = json.dumps(message, ensure_ascii=False).encode('utf-8') + b'\n'
-    sock.sendall(data + payload if payload else data)
+    return data + payload if payload else data
+
+
+def send_message(sock: socket.socket, message: dict, payload: bytes | None = None) -> None:
+    sock.sendall(_encode_message(message, payload))
 
 
 def _unique_fields(pairs):
