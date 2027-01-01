@@ -4,16 +4,21 @@ import io
 import json
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from ok.child_session import client, protocol
 from ok.child_session.stream import FramePacket, FrameStream, StaleDecision, StreamStopped
+from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
+from ok.task.task import BaseTask
 from ok.util.handler import ExitEvent
+from test_executor_jobs import make_test_executor
 
 
 class Peer:
@@ -141,10 +146,16 @@ def test_revocation_before_write_or_status_publication(wire, monkeypatch, phase)
     assert wire.effects == ['click']
 
 
-@pytest.mark.parametrize('replace', [False, True])
-def test_queued_launch_cannot_move_to_another_connection(wire, monkeypatch, replace):
+@pytest.mark.parametrize('change', ['invalidate', 'reconnect', 'replace'])
+@pytest.mark.parametrize('cmd', ['launch', 'key_up', 'mouse_up'])
+def test_queued_command_requires_original_connection_or_same_agent_cleanup(wire, monkeypatch, change, cmd):
     agent = wire.agent
-    agent.call('ping')
+    release = cmd in protocol.RELEASE_COMMANDS
+    params = dict(key='a' if cmd == 'key_up' else 'left') if release else dict(path='app.exe')
+    if release:
+        agent.call(cmd.replace('_up', '_down'), **params)
+    else:
+        agent.call('ping')
     lock = agent._lock
     waiting = threading.Event()
 
@@ -164,18 +175,24 @@ def test_queued_launch_cannot_move_to_another_connection(wire, monkeypatch, repl
 
     with ThreadPoolExecutor(1) as pool:
         with lock:
-            pending = pool.submit(agent.call, 'launch', path='app.exe')
+            pending = pool.submit(agent.call, cmd, **params)
             assert waiting.wait(3)
-            if replace:
-                agent.close()
-                agent.call('ping')
-            else:
+            if change == 'invalidate':
                 agent.invalidate_connection()
+            else:
+                agent.close()
+                if change == 'replace':
+                    wire.info['instance'] = 'second'
+                agent.call('ping')
         error = pending.exception(3)
-    assert 'launch' not in wire.received and not wire.effects
+    if release and change != 'replace':
+        assert error is None and wire.received.count(cmd) == wire.effects.count(cmd) == 1
+        return
+    assert cmd not in wire.received and cmd not in wire.effects
     assert isinstance(error, client.AgentNotReady)
-    assert agent.call('launch', path='app.exe')['ok']
-    assert wire.effects == ['launch']
+    if not release:
+        assert agent.call('launch', path='app.exe')['ok']
+        assert wire.effects == ['launch']
 
 
 def test_same_port_and_pid_cannot_transfer_a_pending_click(wire, monkeypatch):
@@ -250,3 +267,73 @@ def test_cancel_while_authorizing_stream_start(wire, monkeypatch):
     error = pause.race(lambda: wire.agent.start_stream(cancelled=cancel), cancel.set)
     assert isinstance(error, StreamStopped)
     assert wire.received == ['hello', 'window_info']
+
+
+@pytest.mark.parametrize('change', ['pause', 'run'])
+def test_real_task_loses_its_decision_during_last_identity_read(wire, monkeypatch, change):
+    event = ExitEvent()
+    window = ChildSessionWindow(wire.agent, event)
+    capture = ChildSessionCaptureMethod(wire.agent, window, event)
+    executor = make_test_executor(capture, ChildSessionInteraction(capture, window))
+    executor.exit_event = event
+    executor.paused = False
+    task = executor.current_task = BaseTask(executor, SimpleNamespace(tr=str))
+    task.running = task._enabled = True
+    pause = Pause(2)  # Validate window_info, then authorize stream_input on this socket.
+
+    def submit():
+        executor.thread = threading.current_thread()
+        with task.capture_stream() as stream:
+            wire.now = time.perf_counter_ns()
+            packet = FramePacket(stream._spec, 2, wire.now, wire.now, wire.now, np.zeros((11, 17, 3), np.uint8))
+            stream._client._frames.wait_next.return_value = packet
+            inputs = stream.input_for(stream.wait_next(timeout=1), max_age=10)
+            wire.window.side_effect = lambda: monkeypatch.setattr(wire.agent, 'agent_info',
+                                                                   lambda: pause() or wire.info.copy())
+            inputs.move_relative_native(1, 2)
+
+    interrupt = executor.pause if change == 'pause' else lambda: executor.invalidate_child_capture(capture)
+    error = pause.race(submit, interrupt)
+    assert 'stream_input' not in wire.received and not wire.effects
+    assert isinstance(error, StreamStopped)
+    assert executor._capture_stream is None and executor._frame is None
+
+
+def test_encoding_failure_is_not_an_unknown_input(wire):
+    with pytest.raises(protocol.AgentError) as error:
+        wire.agent.call('input_text', text='\ud800')
+    assert not isinstance(error.value, protocol.InputOutcomeUnknown)
+    assert wire.received == ['hello']
+    assert wire.agent.call('input_text', text='ok')['ok']
+    assert wire.effects == ['input_text']
+
+
+@pytest.mark.parametrize('connected', [False, True])
+def test_revocation_before_first_action_cannot_rebind_a_decision(wire, connected):
+    agent = wire.agent
+    if connected:
+        agent.call('ping')
+    with agent.start_stream() as stream:
+        packet = FramePacket(stream.spec, 2, 100, 110, 120, None)
+        agent.invalidate_connection()
+        agent.call('ping')
+        assert stream.status()['state'] == 'running'
+        with pytest.raises(StreamStopped, match='connection changed'):
+            agent.stream_input(stream, packet, 200, 'click', {}, check_current=stream.check_running)
+        assert 'stream_input' not in wire.received
+    assert agent.call('click')['ok']
+    assert wire.effects == ['click']
+
+
+def test_stale_expected_connection_does_not_close_the_new_one(wire):
+    agent = wire.agent
+    agent.call('ping')
+    old = agent.connection_id
+    agent.invalidate_connection()
+    agent.call('ping')
+    current = agent.connection_id
+    with pytest.raises(client.AgentNotReady):
+        agent.call('launch', expected_connection=old)
+    assert current is not None and agent.connection_id is current
+    assert agent.call('click', expected_connection=current)['ok']
+    assert wire.effects == ['click']
