@@ -53,6 +53,22 @@ def submit(d, action='click', **options):
     return d.stream.submit_input(d.packet, action, **(d.options | options))
 
 
+@pytest.mark.parametrize('change', ['agent', 'window', 'missing'])
+def test_pid_mismatch_prevents_consuming_a_stream_permit(decision, change):
+    d = decision
+    assert d.packet.spec.pid == d.target['pid'] != d.status['agent_pid']
+    if change == 'agent':
+        d.status['agent_pid'] = d.packet.spec.pid
+    elif change == 'window':
+        d.target['pid'] = d.status['agent_pid']
+    else:
+        d.target['target_pid'] = d.target.pop('pid')
+    with pytest.raises(StreamStopped):
+        submit(d)
+    d.permit.assert_not_called()
+    assert d.received == ['window_info', 'stream_stop'] and not d.effects
+
+
 def test_permit_follows_probes_and_encoding_on_original_socket(decision, monkeypatch):
     d = decision
     params = dict(dx=5, dy=-6)
@@ -110,7 +126,7 @@ def test_failed_preflight_does_not_consume_or_reconnect(decision, change):
     elif change == 'focus':
         d.target['foreground'] = False
     elif change == 'target':
-        d.target['target_pid'] += 1
+        d.target['pid'] += 1
     elif change == 'revoke':
         d.window.side_effect = d.agent.invalidate_connection
     elif change == 'control':

@@ -626,7 +626,6 @@ class Agent:
 
     def _serve_commands(self, conn):
         authed = False
-        legacy_window_pid = False
         control = False
         stream_input = False
         retiring = False
@@ -641,7 +640,6 @@ class Agent:
                         if self._retiring or self.exit_event.is_set():
                             return
                         self._clients.add(conn)
-                    legacy_window_pid = 'require_admin' not in req
                     authed = True
                 try:
                     if cmd in ('stream_start', 'stream_status', 'stream_stop'):
@@ -658,9 +656,6 @@ class Agent:
                         retiring = reply.get('retiring') is True
                     else:
                         reply, payload = self.handle(cmd, req)
-                        # Earlier clients use window_info.pid as the stream target.
-                        if legacy_window_pid and cmd == 'window_info' and 'target_pid' in reply:
-                            reply['pid'] = reply['target_pid']
                 except Exception as e:
                     # Expected rejections return a reply. An unexpected failure
                     # here can happen after the driver already accepted input.

@@ -375,7 +375,7 @@ class ChildSessionTab(QWidget):
         self._refreshing = False
         info = status.get('agent')
         session = status.get('session')
-        if not isinstance(info, dict) or protocol.agent_identity_issue(info, session, self.project):
+        if not isinstance(info, dict) or protocol.agent_identity_issue(info, session, self.project, window=True):
             info = None
         elif '_connection' in info:
             connection = self.device_manager.child_session_client().connection_id

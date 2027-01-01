@@ -84,6 +84,7 @@ class AgentClient:
         self._reader: BinaryIO | None = None
         self._agent = None
         self._hello = None
+        self._legacy_pid_layout = False
         self._generation = self._socket_generation = 0
         self.connection_id: object | None = None
         self.last_error: str | None = None
@@ -131,6 +132,7 @@ class AgentClient:
             self._reader = None
             self._agent = None
             self._hello = None
+            self._legacy_pid_layout = False
 
     def _check_generation(self, generation):
         if generation != self._generation:
@@ -196,6 +198,9 @@ class AgentClient:
             self._reader = self._sock.makefile('rb')
             reply, _ = self._exchange('hello', token=identity.token, require_admin=identity.require_admin,
                                       version=protocol.PROTOCOL_VERSION)
+            self._legacy_pid_layout = protocol.legacy_agent_pid_layout(reply)
+            if self._legacy_pid_layout:
+                reply = protocol.normalize_legacy_status(reply)
             self._validate_status(reply, identity)
             with _dispatch_lock:
                 self._check_generation(self._socket_generation)
@@ -223,7 +228,7 @@ class AgentClient:
         # A spec may outlive its socket or be passed to a second client. Never
         # copy the authentication token into a packet, log or recovery request.
         agent = self._agent
-        fields = (protocol.project_key(self.project_dir), agent.session, agent.pid, agent.port, agent.instance,
+        fields = (protocol.project_key(self.project_dir), agent.session, agent.agent_pid, agent.port, agent.instance,
                   agent.token, agent.require_admin, self._hello['elevated'])
         return hashlib.sha256(json.dumps(fields).encode()).digest()
 
@@ -316,10 +321,16 @@ class AgentClient:
             if is_input:
                 self._validate_input_receipt(cmd, reply, payload)
             elif self.windows_session and cmd in ('ping', 'window_info'):
-                # Older streaming agents report the window PID but no agent PID.
-                if (cmd == 'window_info' and self._agent.instance is None and 'project' not in reply
-                        and 'target_pid' not in reply and 'pid' in reply and self._supports(protocol.STREAM_CAPABILITY)):
-                    reply['target_pid'] = reply.pop('pid')
+                if self._legacy_pid_layout:
+                    try:
+                        reply = protocol.normalize_legacy_status(reply, window=cmd == 'window_info')
+                    except AgentError as exc:
+                        raise AgentNotReady(str(exc)) from exc
+                elif cmd == 'window_info' and 'pid' in reply and 'agent_pid' not in reply:
+                    # Only a pre-instance stream handshake permits a window PID on its own.
+                    if (self._agent.instance is not None or not self._supports(protocol.STREAM_CAPABILITY)
+                            or any(key in self._hello for key in ('project', 'instance', 'agent_pid'))):
+                        raise AgentNotReady('missing child-session agent PID')
                 self._validate_status(reply, self._agent, window=cmd == 'window_info')
             elif self.windows_session and cmd in ('frame', 'stream_recover_frame', 'stream_start', 'stream_status'):
                 self._check_agent()
@@ -517,7 +528,7 @@ class AgentClient:
                 if not release:
                     # ChildSessionWindow.info() can be cached for a second.
                     window, _ = self._exchange('window_info')
-                    target = (window.get('target_pid'), window.get('hwnd'), window.get('width'), window.get('height'))
+                    target = (window.get('pid'), window.get('hwnd'), window.get('width'), window.get('height'))
                     if (window.get('exists') is not True or window.get('foreground') is not True
                             or any(type(value) is not int for value in target)
                             or target != (spec.pid, spec.hwnd, spec.width, spec.height)):
@@ -681,7 +692,7 @@ class StreamClient:
                 or window.get('session') != hello.get('session')):
             raise AgentError('stream requires a foreground game window in the agent session')
         try:
-            self.spec = StreamSpec(window.get('session'), window.get('target_pid'), window.get('hwnd'),
+            self.spec = StreamSpec(window.get('session'), window.get('pid'), window.get('hwnd'),
                                    window.get('width'), window.get('height'), _source=self._control._stream_source())
         except ValueError as e:
             raise AgentError('invalid stream target') from e

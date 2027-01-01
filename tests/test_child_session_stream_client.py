@@ -106,15 +106,84 @@ def streaming_agent(peer, monkeypatch):
     monkeypatch.setattr(host, 'settings', lambda: policy.copy())
     monkeypatch.setattr(client.AgentClient, 'agent_info', lambda self: state.copy())
     monkeypatch.setattr(client.time, 'perf_counter_ns', lambda: 150)
-    identity = dict(pid=5, project=protocol.project_key('project'), instance='original')
+    identity = dict(agent_pid=5, project=protocol.project_key('project'), instance='original')
     hello = dict(HELLO, **identity, capabilities=[protocol.STREAM_CAPABILITY, protocol.STREAM_INPUT_CAPABILITY,
                                                  protocol.RELATIVE_MOUSE_CAPABILITY])
-    window = dict(WINDOW, **identity, target_pid=42)
+    window = dict(WINDOW, **identity)
     agent = client.AgentClient('project')
     try:
         yield agent, hello, window, state, policy
     finally:
         agent.close()
+
+
+@pytest.fixture
+def legacy_streaming_agent(streaming_agent):
+    agent, hello, window, *_ = streaming_agent
+    hello.update(version=1, retire_idle=True, pid=hello.pop('agent_pid'))
+    window['target_pid'] = window['pid']
+    window['pid'] = window.pop('agent_pid')
+    return agent, hello, window
+
+
+def test_legacy_pid_layout_is_normalized_on_both_sockets(peer, legacy_streaming_agent):
+    queue, _, _ = peer
+    agent, hello, window = legacy_streaming_agent
+    business = queue(hello, hello, window, window, dict(ok=True))
+    control = queue(hello, window, STARTED, STOPPED)
+    ping = agent.call('ping')
+    assert ping['agent_pid'] == 5 and 'pid' not in ping
+    info = agent.call('window_info')
+    assert (info['agent_pid'], info['pid']) == (5, 42) and 'target_pid' not in info
+    with agent.start_stream() as stream:
+        assert stream.spec.pid == 42
+        packet = FramePacket(stream.spec, 1, 100, 110, 120, Mock())
+        agent.stream_input(stream, packet, 200, 'click', {}, check_current=Mock())
+    agent.close()
+    assert control()[2]['pid'] == business()[-1]['decision']['pid'] == 42
+
+
+@pytest.mark.parametrize('change', ['missing', 'agent', 'layout'])
+def test_legacy_stream_never_uses_the_agent_as_a_missing_target(peer, legacy_streaming_agent, change):
+    queue, _, _ = peer
+    agent, hello, window = legacy_streaming_agent
+    if change == 'missing':
+        del window['target_pid']
+    elif change == 'agent':
+        window['pid'] = 6
+    else:
+        window['agent_pid'] = window['pid']
+    requests = queue(hello, window, eof=True)
+    with pytest.raises(protocol.AgentError):
+        agent.start_stream()
+    FrameStream.create.assert_not_called()
+    assert [r['cmd'] for r in requests()] == ['hello', 'window_info']
+
+
+def test_reconnect_discards_legacy_layout_and_rejects_midstream_downgrade(peer, legacy_streaming_agent):
+    queue, _, _ = peer
+    agent, hello, window = legacy_streaming_agent
+    queue(hello, hello)
+    agent.call('ping')
+    agent.close()
+    current = dict(hello)
+    current['agent_pid'] = current.pop('pid')
+    requests = queue(current, current, window)
+    assert agent.call('ping')['agent_pid'] == 5
+    with pytest.raises(client.AgentNotReady):
+        agent.call('window_info')
+    assert agent.connection_id is None
+    assert [r['cmd'] for r in requests()] == ['hello', 'ping', 'window_info']
+
+
+def test_pre_instance_window_pid_requires_stream_capability(peer):
+    queue, _, _ = peer
+    requests = queue(dict(HELLO, capabilities=[]), WINDOW)
+    agent = client.AgentClient('project')
+    with pytest.raises(client.AgentNotReady):
+        agent.call('window_info')
+    assert agent.connection_id is None
+    assert [r['cmd'] for r in requests()] == ['hello', 'window_info']
 
 
 @pytest.mark.parametrize('entry', ['frame', 'start', 'recover', 'stream_start', 'stream_input',
@@ -161,7 +230,7 @@ def test_bound_input_accepts_two_connections_to_one_instance(peer, streaming_age
 
 
 @pytest.mark.parametrize('phase', ['start', 'input'])
-@pytest.mark.parametrize('change', [dict(elevated=False), dict(project='other'), dict(instance='other'), dict(pid=7)],
+@pytest.mark.parametrize('change', [dict(elevated=False), dict(project='other'), dict(instance='other'), dict(agent_pid=7)],
                          ids=['elevation', 'project', 'instance', 'agent-pid'])
 def test_contradictory_window_identity_blocks_stream_dispatch(peer, streaming_agent, phase, change):
     queue, _, _ = peer

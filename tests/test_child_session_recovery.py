@@ -134,6 +134,32 @@ def test_idle_agent_stops_admitting_clients_and_releases_its_state(pair):
     assert pair.process.call_args.args == (5000,)
 
 
+def test_legacy_retirement_uses_the_pid_layout_of_the_control_handshake(pair):
+    handle = pair.agent.handle
+    retire = pair.agent._retire_idle
+
+    def legacy_status(cmd, req):
+        reply, payload = handle(cmd, req)
+        reply['pid'] = reply.pop('agent_pid')
+        return reply, payload
+
+    def legacy_retire(conn, request):
+        assert 'agent_pid' not in request and request['pid'] == pair.state['pid']
+        request['agent_pid'] = request.pop('pid')
+        reply = retire(conn, request)
+        reply['pid'] = reply.pop('agent_pid')
+        return reply
+
+    pair.agent.handle = legacy_status
+    pair.agent._retire_idle = Mock(side_effect=legacy_retire)
+    info = pair.client.probe()
+    pair.join()
+    assert info['agent_pid'] == pair.state['pid'] and 'pid' not in info
+    recovery.retire_idle(pair.client, pair.executor, pair.project, 42, info, lambda: True)
+    pair.agent._retire_idle.assert_called_once()
+    assert not os.path.exists(pair.path)
+
+
 def test_revocation_during_final_process_check_cancels_retirement(pair):
     def invalidate(timeout):
         if timeout == 0:
@@ -299,7 +325,7 @@ def test_shutdown_never_confirms_incomplete_cleanup(pair, resource):
 
 @pytest.mark.parametrize('invalid', [dict(unknown=True), dict(elevated=0), dict(busy=True),
                                     dict(busy=1), dict(retiring=False), dict(agent_pid=True),
-                                    dict(agent_pid=os.getpid() + 1, pid=os.getpid())])
+                                    dict(agent_pid=os.getpid() + 1, pid=os.getpid()), dict(pid=os.getpid())])
 def test_unconfirmed_retirement_is_not_replayed_or_treated_as_exit(pair, invalid):
     pair.agent._retire_idle = Mock(return_value=dict(pair.agent._identity(), ok=True, retiring=True))
     pair.agent._retire_idle.return_value.update(invalid)

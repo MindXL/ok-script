@@ -105,6 +105,7 @@ def retire_idle(client, executor, project, session, info, current):
 
     def matches(reply):
         return (isinstance(reply, dict) and reply.get('ok') is True and 'error' not in reply
+                and 'pid' not in reply and 'target_pid' not in reply
                 and reply.get('unknown', False) is False and reply.get('busy', False) is False
                 and all(type(reply.get(k)) is type(v) and reply[k] == v for k, v in expected.items()))
 
@@ -123,9 +124,15 @@ def retire_idle(client, executor, project, session, info, current):
                     raise AgentError('agent changed before recovery handshake')
                 protocol.send_message(conn, dict(cmd='hello', token=identity.token, version=protocol.PROTOCOL_VERSION))
                 hello, _ = protocol.read_message(reader, allow_payload=False)
+                legacy = protocol.legacy_agent_pid_layout(hello)
+                if legacy:
+                    hello = protocol.normalize_legacy_status(hello)
                 if not matches(hello) or hello.get('retire_idle') is not True:
                     raise AgentError('agent changed or cannot retire safely')
-                request = protocol._encode_message(dict(expected, cmd='retire_idle'))
+                fields = dict(expected, cmd='retire_idle')
+                if legacy:
+                    fields['pid'] = fields.pop('agent_pid')
+                request = protocol._encode_message(fields)
                 check_current()
                 if client._identity() != identity or exited(0):
                     raise AgentError('agent changed during recovery')
@@ -136,6 +143,8 @@ def retire_idle(client, executor, project, session, info, current):
                 reply, _ = protocol.read_message(reader, allow_payload=False)
                 if reply.get('busy') is True:
                     raise AgentBusy(f"agent refused recovery: {reply.get('error') or 'agent busy'}")
+                if legacy:
+                    reply = protocol.normalize_legacy_status(reply)
                 if not matches(reply) or reply.get('retiring') is not True:
                     raise AgentError('agent refused recovery: identity or elevation policy changed')
         except (OSError, ValueError) as exc:
