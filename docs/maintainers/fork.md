@@ -12,11 +12,13 @@
 | `upstream/fix/*`、`upstream/feature/*` | 官方正式标签或核实过的上游目标分支提交 | 通用修复或功能，作为上游 PR 的来源分支 |
 | `adapt/*` | MindXL `master` | 合入通用分支，解决与 Fork 扩展的冲突并补充适配 |
 
-- 普通提交按功能、测试、打包、文档拆分。MindXL 主线及所有分支的提交标题和正文统一使用英文，标题用祈使语气概括改动。新增代码注释沿用上游的英文风格。
+- MindXL 主线及所有分支的普通提交按功能、测试、打包、文档等逻辑拆分，遵循 Conventional Commits。标题格式为 `type(scope): description`，省略作用域时使用 `type: description`。
+- 按改动目的选择类型，如 `feat`、`fix`、`test`、`docs`、`refactor`、`perf`、`build`、`ci`、`chore`。同一模块沿用已有作用域，例如 `fix(child-session): Validate the agent handshake`。
+- 普通提交的标题和正文统一使用英文，标题中的描述用祈使语气概括改动。新增代码注释沿用上游的英文风格。
 - 向上游提交 PR 时，标题采用中英双语，正文以中文为主，必要时补充英文摘要。
 - 推送、打标签和向上游提交 PR 均需明确授权。
 - 如果 B 依赖 A，可以从 A 开始开发 B。两个功能需要分别查看或回退时，先把 A 合入 `master`，再把 B 直接合入 `master`。只有一起交付的子任务才逐级合入父分支。
-- 所有合并使用 `git merge --no-ff --no-edit <分支或标签>`。即使能快进也保留合并提交，沿用 Git 自动生成的消息，不传 `-m`。用 `git log --first-parent --oneline` 核对主线。
+- 所有合并使用 `git merge --no-ff --no-edit <分支或标签>`。即使能快进也保留合并提交，沿用 Git 自动生成的消息，不添加类型前缀，不传 `-m`。用 `git log --first-parent --oneline` 核对主线。
 - 正式验收后保留对应提交，用新提交修正问题。保留已发布的 tag、安装包、哈希和实测记录。确认远程已保存并获得清理授权后，才用 `git branch -d` 删除已合并分支。
 
 ## 向上游贡献并在 Fork 提前使用
