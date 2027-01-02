@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 30
     env:
       # Keep the workflow on the CI branch and test the exact upstream fix.
-      TARGET_SHA: 4f84a8e7bb59f677cdd1f36dfab425180d5c7c18
+      TARGET_SHA: 3f0595979a11020f85f71fed099ee2e610661b67
       OK_SCRIPT_BUILD_VERSION: 0.0.0+local
       QT_QPA_PLATFORM: offscreen
     defaults:
