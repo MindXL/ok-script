@@ -238,8 +238,16 @@ def test_revocation_after_effect_preserves_receipt_or_unknown(wire, lost):
     pause = Pause()
     wire.after_effect.side_effect = pause
     action = Mock(side_effect=lambda: agent.call('move_relative', dx=1, dy=-2))
-    error = pause.race(action, agent.invalidate_connection)
+
+    def disconnect():
+        sock = wire.writes[-1][0]
+        agent.invalidate_connection()
+        agent.invalidate_connection()
+        assert not sock.reader.closed
+
+    error = pause.race(action, disconnect)
     action.assert_called_once_with()
+    assert wire.writes[-1][0].reader.closed
     assert wire.received == ['hello', 'move_relative']
     assert wire.effects == ['move_relative']
     assert isinstance(error, protocol.InputOutcomeUnknown) if lost else error is None

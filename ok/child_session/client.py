@@ -3,6 +3,7 @@
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import BinaryIO
 
@@ -61,7 +62,6 @@ class AgentClient:
         self._agent = None
         # Preserve the last WTS-verified identity across a socket close for sign-out only.
         self._verified_agent = None
-        self._hello = None
         # Order revocation and admission without holding this lock across I/O.
         self._dispatch_lock = threading.Lock()
         self._generation = self._socket_generation = 0
@@ -84,18 +84,24 @@ class AgentClient:
             self._generation += 1
             self.connection_id = None
 
-        def close_stale():
+        self._close_revoked()
+
+    @contextmanager
+    def _io(self):
+        try:
             with self._lock:
+                yield
+        finally:
+            # Check after unlocking so a concurrent invalidation cannot miss the handoff.
+            self._close_revoked()
+
+    def _close_revoked(self):
+        if self._socket_generation != self._generation and self._lock.acquire(blocking=False):
+            try:
                 if self._socket_generation != self._generation:
                     self.close()
-
-        if self._lock.acquire(blocking=False):
-            try:
-                close_stale()
             finally:
                 self._lock.release()
-        else:
-            threading.Thread(target=close_stale, name='ChildSessionDisconnect', daemon=True).start()
 
     def close(self):
         with self._lock:
@@ -116,7 +122,6 @@ class AgentClient:
             self._sock = None
             self._reader = None
             self._agent = None
-            self._hello = None
 
     def _check_generation(self, generation):
         if generation != self._generation:
@@ -145,17 +150,21 @@ class AgentClient:
             self._verified_agent = None
         raise AgentNotReady('Windows child session changed')
 
-    def _validate_status(self, reply, identity, *, window=False, sign_out=False):
+    def _live_session(self, identity):
         from ok.child_session import win_api
-        hello = self._hello
         session = win_api.child_session_id()
-        # A reconnect clears hello, but sign-out still requires the last verified elevation.
+        if self._identity() != identity:
+            self._verified_agent = None
+            raise AgentNotReady('child-session agent changed')
+        return session
+
+    def _validate_status(self, reply, identity, *, window=False, sign_out=False):
+        session = self._live_session(identity)
+        # Keep the last verified elevation across reconnects for sign-out.
         verified = self._verified_agent
-        if (self._identity() != identity
-                or not isinstance(reply, dict) or reply.get('instance') != identity.instance
+        if (not isinstance(reply, dict) or reply.get('instance') != identity.instance
                 or (identity.instance is not None and ('project' not in reply or 'agent_pid' not in reply))
                 or reply.get('unknown', False) is not False
-                or (hello is not None and reply.get('elevated') is not hello.get('elevated'))
                 or (verified is not None and verified.identity == identity
                     and reply.get('elevated') is not verified.elevated)):
             self._verified_agent = None
@@ -202,7 +211,6 @@ class AgentClient:
             self._validate_status(reply, identity, sign_out=sign_out)
             with self._dispatch_lock:
                 self._check_generation(self._socket_generation)
-                self._hello = reply
                 self._agent = identity
                 self.connection_id = object()
         except BaseException:
@@ -215,7 +223,8 @@ class AgentClient:
         identity = self._agent
         if identity is None or self.connection_id is None or self._sock is None:
             raise AgentNotReady('missing authenticated agent identity')
-        self._validate_status(self._hello, identity, sign_out=sign_out)
+        self._check_session(identity, self._live_session(identity), sign_out=sign_out)
+        self._check_generation(self._socket_generation)
 
     def _prepare(self, cmd, params):
         # Even serialization can yield. Finish fallible preparation before
@@ -265,7 +274,7 @@ class AgentClient:
         # to that same authenticated instance, never a replacement agent.
         release_owner = self._agent if self.windows_session and cmd in protocol.RELEASE_COMMANDS else None
         attempts = self.attempts if cmd in _RETRYABLE else 1
-        with self._lock:
+        with self._io():
             # A stale caller has no claim on a newer client's authenticated socket.
             if expected_connection is not None and self.connection_id is not expected_connection:
                 raise AgentNotReady('child-session connection changed before command dispatch')
@@ -335,7 +344,7 @@ class AgentClient:
 
     def window_info_with_connection(self):
         """Read the reply and its owner before another request can reconnect."""
-        with self._lock:
+        with self._io():
             info = self.call('window_info')
             connection = self.connection_id
             if connection is None:
@@ -350,7 +359,7 @@ class AgentClient:
 
     def probe(self, *, window=False):
         """Keep an unsuitable agent visible to the UI without authorizing commands."""
-        with self._lock:
+        with self._io():
             try:
                 info = self.call('window_info' if window else 'ping')
             except AgentNotReady as exc:
